@@ -10,6 +10,7 @@ import { renderHudToCanvas } from './utils/exportHudPng';
 import { bytesToHex, getNowTimestamp, parseHexString } from './utils/formatters';
 import {
   WATCH_FACE_COMMANDS,
+  build0x6BNotificationWrites,
   build0x83BlockWrites,
   encodeCanvasToRgb565Payload,
   splitPayloadIntoBlocks,
@@ -451,6 +452,87 @@ export default function App() {
     rejectPendingWaiters('Upload cancelled by user.');
   }, [rejectPendingWaiters]);
 
+  const handleSendFastText = useCallback(
+    async (
+      title: string,
+      body: string,
+      appId = 0x06
+    ): Promise<{ ok: boolean; acked: boolean; ms: number; error?: string }> => {
+      const writeChar = writeCharRef.current;
+      if (!writeChar) {
+        return { ok: false, acked: false, ms: 0, error: 'Connect VERVE NEO first.' };
+      }
+      const started = performance.now();
+      try {
+        if (notifyCharRef.current && !notifyEnabled) {
+          notifyCharRef.current.addEventListener('characteristicvaluechanged', handleNotification);
+          await notifyCharRef.current.startNotifications();
+          setNotifyEnabled(true);
+        }
+
+        const ackPromise = waitForRx(
+          (b) => b.length >= 6 && b[0] === 0x00 && b[1] === 0xfc && b[4] === 0x04 && b[5] === 0x6b,
+          1800,
+          '0x6B notification ACK'
+        ).catch(() => null);
+
+        let writes = build0x6BNotificationWrites(title, body, appId, 240);
+        try {
+          for (const chunk of writes) {
+            await writeChar.writeValueWithoutResponse(new Uint8Array(chunk));
+          }
+        } catch {
+          writes = build0x6BNotificationWrites(title, body, appId, 20);
+          for (const chunk of writes) {
+            await writeChar.writeValueWithoutResponse(new Uint8Array(chunk));
+            await new Promise((r) => window.setTimeout(r, 8));
+          }
+        }
+
+        appendLog({
+          direction: 'TX',
+          characteristic: 'B002',
+          hex: bytesToHex(writes[0]),
+          byteCount: writes.reduce((sum, w) => sum + w.length, 0),
+          note: `0x6B fast text (appId=0x${appId.toString(16).padStart(2, '0')}): "${title}" / "${body}"`,
+        });
+
+        const ackFrame = await ackPromise;
+        const ms = Math.round(performance.now() - started);
+        return { ok: true, acked: Boolean(ackFrame), ms };
+      } catch (err) {
+        return {
+          ok: false,
+          acked: false,
+          ms: Math.round(performance.now() - started),
+          error: err instanceof Error ? err.message : 'Failed to send 0x6B packet.',
+        };
+      }
+    },
+    [appendLog, handleNotification, notifyEnabled, waitForRx]
+  );
+
+  const handleBuzzPattern = useCallback(
+    async (pulses: number) => {
+      const writeChar = writeCharRef.current;
+      if (!writeChar) return;
+      for (let i = 0; i < pulses; i++) {
+        await writeChar.writeValueWithoutResponse(new Uint8Array(WATCH_FACE_COMMANDS.findWatch));
+        if (i < pulses - 1) {
+          await new Promise((r) => window.setTimeout(r, 900));
+        }
+      }
+      appendLog({
+        direction: 'TX',
+        characteristic: 'B002',
+        hex: bytesToHex(WATCH_FACE_COMMANDS.findWatch),
+        byteCount: 20,
+        note: `0x0B buzz pattern (${pulses}×)`,
+      });
+    },
+    [appendLog]
+  );
+
   const handlePushHudToWatch = useCallback(async () => {
     const writeChar = writeCharRef.current;
     if (!writeChar) {
@@ -752,6 +834,8 @@ export default function App() {
             onConnect={handleConnect}
             onPushHud={handlePushHudToWatch}
             onCancelUpload={handleCancelUpload}
+            onSendFastText={handleSendFastText}
+            onBuzzPattern={handleBuzzPattern}
           />
         )}
 

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Copy, Check, Download, Pause, Play, RotateCcw, Upload, X } from 'lucide-react';
+import { Copy, Check, Download, Pause, Play, RotateCcw, Upload, X, Zap } from 'lucide-react';
 import { DEMO_ROUTE_STEPS, DEVICE_SPEC, MANEUVER_META } from '../data/verifiedData';
 import type { HudUploadState } from '../App';
 import { HudState, ManeuverType } from '../types';
@@ -20,6 +20,12 @@ interface HudSimulatorProps {
   onConnect: () => void;
   onPushHud: () => void;
   onCancelUpload: () => void;
+  onSendFastText: (
+    title: string,
+    body: string,
+    appId?: number
+  ) => Promise<{ ok: boolean; acked: boolean; ms: number; error?: string }>;
+  onBuzzPattern: (pulses: number) => Promise<void>;
 }
 
 const MANEUVER_LIST: ManeuverType[] = [
@@ -45,12 +51,76 @@ export function HudSimulator({
   onConnect,
   onPushHud,
   onCancelUpload,
+  onSendFastText,
+  onBuzzPattern,
 }: HudSimulatorProps) {
   const [scale, setScale] = useState<1 | 1.5 | 2>(1.5);
   const [isPlaying, setIsPlaying] = useState(false);
   const [routeIndex, setRouteIndex] = useState(0);
   const [copied, setCopied] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [labOpen, setLabOpen] = useState(true);
+  const [testAppId, setTestAppId] = useState(0x06);
+  const [useUnicodeArrow, setUseUnicodeArrow] = useState(true);
+  const [fastStatus, setFastStatus] = useState<string | null>(null);
+  const [fastBusy, setFastBusy] = useState(false);
+
+  const asciiTagFor = (m: ManeuverType) =>
+    ({
+      straight: 'STRAIGHT',
+      'slight-left': 'KEEP-L',
+      left: 'LEFT',
+      'sharp-left': 'SHARP-L',
+      'slight-right': 'KEEP-R',
+      right: 'RIGHT',
+      'sharp-right': 'SHARP-R',
+      'u-turn-left': 'U-TURN-L',
+      'u-turn-right': 'U-TURN-R',
+      roundabout: 'RNDABT',
+      arrive: 'ARRIVE',
+    })[m];
+
+  const handleQuickFastText = async (overrideDist?: number) => {
+    if (!connected) {
+      onConnect();
+      return;
+    }
+    setFastBusy(true);
+    const dist = overrideDist ?? hud.distanceToTurnMeters;
+    const distStr = formatTurnDistance(dist, hud.unit);
+    const title = useUnicodeArrow
+      ? `${MANEUVER_META[hud.maneuver].shortCode} ${distStr}`
+      : `${asciiTagFor(hud.maneuver)}  ${distStr}`;
+    const body = `${hud.roadName || 'Ahead'} | ${formatRemaining(hud.remainingKm, hud.unit)} | ETA ${hud.eta}`;
+    const res = await onSendFastText(title, body, testAppId);
+    setFastBusy(false);
+    if (!res.ok) {
+      setFastStatus(`Error: ${res.error}`);
+    } else if (res.acked) {
+      setFastStatus(`ACK in ${res.ms} ms · "${title}" (appId 0x${testAppId.toString(16).padStart(2, '0')})`);
+    } else {
+      setFastStatus(`Sent (${res.ms} ms, no ACK) · "${title}"`);
+    }
+  };
+
+  const handleCountdownBurst = async () => {
+    if (!connected) {
+      onConnect();
+      return;
+    }
+    setFastBusy(true);
+    for (const d of [300, 200, 100]) {
+      const distStr = formatTurnDistance(d, hud.unit);
+      const title = useUnicodeArrow
+        ? `${MANEUVER_META[hud.maneuver].shortCode} ${distStr}`
+        : `${asciiTagFor(hud.maneuver)}  ${distStr}`;
+      const body = `${hud.roadName || 'Ahead'} | ${formatRemaining(hud.remainingKm, hud.unit)} | ETA ${hud.eta}`;
+      const res = await onSendFastText(title, body, testAppId);
+      setFastStatus(`Burst ${distStr}: ${res.acked ? `ACK ${res.ms} ms` : res.ok ? 'sent' : res.error}`);
+      if (d > 100) await new Promise((r) => window.setTimeout(r, 1800));
+    }
+    setFastBusy(false);
+  };
 
   useEffect(() => {
     if (!isPlaying) return;
@@ -335,6 +405,19 @@ export function HudSimulator({
                 </button>
                 <button
                   type="button"
+                  disabled={fastBusy || uploadState.active}
+                  onClick={() => handleQuickFastText()}
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 ${
+                    connected
+                      ? 'bg-[#1D4ED8] text-white hover:bg-[#1E40AF]'
+                      : 'border border-blue-300 bg-blue-50 text-[#1D4ED8] hover:bg-blue-100'
+                  }`}
+                >
+                  <Zap className="w-3.5 h-3.5" />
+                  {connected ? (fastBusy ? 'Sending...' : 'Test Fast Text (0x6B)') : 'Connect for 0x6B Test'}
+                </button>
+                <button
+                  type="button"
                   disabled={uploadState.active}
                   onClick={() => {
                     if (!connected) {
@@ -354,6 +437,68 @@ export function HudSimulator({
                 </button>
               </div>
             </div>
+
+            {labOpen && (
+              <div className="border border-blue-200 bg-blue-50/40 rounded p-3 space-y-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-900">
+                    Laptop Live Test Lab (0x6B Instant Text + 0x0B Buzz)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setLabOpen(false)}
+                    className="text-slate-500 hover:text-slate-800"
+                  >
+                    Hide
+                  </button>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="inline-flex items-center gap-1.5 text-slate-700">
+                    <span>Icon ID</span>
+                    <select
+                      value={testAppId}
+                      onChange={(e) => setTestAppId(Number(e.target.value))}
+                      className="border border-slate-300 bg-white rounded px-2 py-1 text-xs font-mono text-slate-900"
+                    >
+                      {Array.from({ length: 16 }, (_, i) => (
+                        <option key={i} value={i}>
+                          0x{i.toString(16).padStart(2, '0').toUpperCase()}
+                          {i === 1 ? ' (Call screen)' : i === 6 ? ' (Facebook)' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setUseUnicodeArrow((v) => !v)}
+                    className="px-2.5 py-1 border border-slate-300 bg-white rounded text-slate-800 hover:bg-slate-50"
+                  >
+                    Glyph: {useUnicodeArrow ? 'Arrow (→)' : 'ASCII (RIGHT)'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!connected || fastBusy || uploadState.active}
+                    onClick={handleCountdownBurst}
+                    className="px-2.5 py-1 bg-slate-900 text-white rounded hover:bg-slate-800 disabled:opacity-40"
+                  >
+                    Run 300→200→100m Burst
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!connected}
+                    onClick={() => onBuzzPattern(1)}
+                    className="px-2 py-1 border border-amber-300 bg-amber-50 rounded text-amber-900 hover:bg-amber-100 disabled:opacity-40"
+                  >
+                    Find Watch (0x0B — rings until button press)
+                  </button>
+                </div>
+                {fastStatus && (
+                  <div className="font-mono text-[11px] text-blue-900 bg-white border border-blue-200 rounded px-2.5 py-1.5">
+                    {fastStatus}
+                  </div>
+                )}
+              </div>
+            )}
 
             {confirmOpen && connected && !uploadState.active && (
               <div className="border border-slate-300 bg-slate-50 rounded p-3 flex flex-wrap items-center justify-between gap-3">

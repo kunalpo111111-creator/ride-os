@@ -23,17 +23,24 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import androidx.core.app.NotificationCompat
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Foreground service keeping the BLE link to VERVE NEO alive with:
- * - Pre-lookahead 0x83 HUD updates (starts immediately when turn/road changes, long before reaching it)
- * - Instant (<0.1s) distinct 0x0B haptic buzz patterns (1x Left, 2x Right, 3x U-turn/Sharp)
- * - Automatic reconnect with backoff if BLE drops during a ride
- * - Flash-wear cooldown protection & latest-turn-wins queue
+ * Verve Neo Nav v4.0 foreground BLE service:
+ * - Smart Hybrid Engine:
+ *     * Pre-loads BIG 240x280 BGR565 arrow watch faces (0x83, clock cleared at y=0..98px)
+ *     * Streams INSTANT (<0.3s) live Unicode-arrow updates (0x6B) with 1 clean gentle buzz
+ * - Smart Countdown Milestones (1000/500/300/200/100/50m) so your wrist isn't spammed
+ * - Two-Way Watch <-> Phone Link:
+ *     * Live RTT ping via 0x6D keepalive ACK
+ *     * Auto-ACKs incoming watch frames (0x04, 0x05, 0x09, 0x74, 0x84, 0x86)
+ *     * Logs live watch->phone events and optionally re-pushes current turn when 0x74 arrives
+ * - High-priority BLE (CONNECTION_PRIORITY_HIGH) + 1ms 0x83 pacing + auto-reconnect backoff
  */
 @SuppressLint("MissingPermission")
 class VerveBleService : Service() {
@@ -42,12 +49,25 @@ class VerveBleService : Service() {
         private const val CHANNEL_ID = "verve_neo_nav"
         private const val NOTIF_ID = 4201
 
+        private val DEMO_TURNS = listOf(
+            NavState(ManeuverType.RIGHT, "Turn right", 220, "FC Road", 14.6, "07:42", "Demo"),
+            NavState(ManeuverType.LEFT, "Turn left", 150, "Baner Rd", 11.2, "07:36", "Demo"),
+            NavState(ManeuverType.ROUNDABOUT, "Take 2nd exit", 300, "University Cir", 8.5, "07:29", "Demo"),
+            NavState(ManeuverType.U_TURN_LEFT, "Make a U-turn", 100, "Service Ln", 3.1, "07:18", "Demo"),
+            NavState(ManeuverType.ARRIVE, "Arrive ahead", 50, "Destination", 0.1, "07:12", "Demo")
+        )
+
         @Volatile var isConnected = false
         @Volatile var statusText = "Idle — tap Connect"
         @Volatile var lastPreview: Bitmap? = null
-        @Volatile var lastTurn: NavState = NavState()
-        @Volatile var lastRawMapsText: String = "Waiting for Google Maps notification..."
+        @Volatile var lastTurn: NavState = DEMO_TURNS[0]
+        @Volatile var lastRawMapsText: String = "Waiting for Google Maps / Waze / OsmAnd..."
+        @Volatile var lastWatchEvent: String = "No watch→phone events yet"
+        @Volatile var lastRttMs: Long = -1L
+        @Volatile var turnsSentCount: Int = 0
+        @Volatile var maxWriteBytesInfo: Int = 240
         @Volatile var prefs: HudPrefs = HudPrefs()
+        @Volatile private var demoIdx = 0
         @Volatile private var activeInstance: VerveBleService? = null
 
         var onStatusChanged: (() -> Unit)? = null
@@ -77,18 +97,25 @@ class VerveBleService : Service() {
 
     @Volatile private var ack83Latch: CountDownLatch? = null
     @Volatile private var ack86Latch: CountDownLatch? = null
+    @Volatile private var ack6BLatch: CountDownLatch? = null
     @Volatile private var lastAck86Seq: Int = 0
+    @Volatile private var lastPingSentMs: Long = 0L
     @Volatile private var pendingUpload: NavState? = null
     private val uploading = AtomicBoolean(false)
 
     private var lastUploadTimeMs = 0L
+    private var lastFastTextTimeMs = 0L
+    private var lastFastTextKey: String = ""
+    private var lastMilestoneKey: String = ""
     private var lastUploadedManeuver: ManeuverType? = null
     private var lastUploadedRoad: String = ""
-    private var vibratedForRoad: String = ""
+
+    private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
 
     private val keepaliveRunnable = object : Runnable {
         override fun run() {
             if (isConnected && !uploading.get()) {
+                lastPingSentMs = System.currentTimeMillis()
                 sendRaw(VerveProtocol.keepalive0x6D())
             }
             mainHandler.postDelayed(this, 15000L)
@@ -137,12 +164,39 @@ class VerveBleService : Service() {
             "DISCONNECT" -> {
                 userDisconnected = true
                 mainHandler.removeCallbacks(reconnectRunnable)
+                mainHandler.removeCallbacks(delayedUploadRunnable)
                 disconnectWatch()
             }
-            "TEST_BUZZ_1" -> triggerBuzzPattern(1, "Test Left (1×)")
-            "TEST_BUZZ_2" -> triggerBuzzPattern(2, "Test Right (2×)")
-            "TEST_BUZZ_3" -> triggerBuzzPattern(3, "Test U-turn (3×)")
+            "SYNC_TIME" -> {
+                if (isConnected) {
+                    workerHandler.post {
+                        sendRaw(VerveProtocol.timeSync0x68())
+                        updateStatus("Clock synced (0x68)")
+                    }
+                } else {
+                    updateStatus("Connect watch first")
+                }
+            }
+            "DEMO_NEXT" -> {
+                demoIdx = (demoIdx + 1) % DEMO_TURNS.size
+                val next = DEMO_TURNS[demoIdx]
+                lastTurn = next
+                lastRawMapsText = "[Demo] ${next.instruction} · ${HudRenderer.formatDistance(next.distanceMeters, prefs.useMph)} · ${next.roadName}"
+                if (isConnected) sendLiveText0x6B(next, force = true)
+                notifyUi()
+            }
+            "TEST_0X6B" -> sendLiveText0x6B(lastTurn, force = true)
             "TEST_HUD" -> enqueueUpload(lastTurn, force = true)
+            "FIND_WATCH" -> {
+                if (isConnected) {
+                    workerHandler.post {
+                        sendRaw(VerveProtocol.findWatch0x0B())
+                        updateStatus("Find Watch alarm active — press watch button to stop")
+                    }
+                } else {
+                    updateStatus("Connect watch first")
+                }
+            }
         }
         return START_STICKY
     }
@@ -182,7 +236,7 @@ class VerveBleService : Service() {
     private fun buildNotif(text: String): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_dialog_map)
-            .setContentTitle("Verve Neo Nav")
+            .setContentTitle("Verve Neo Nav v4")
             .setContentText(text)
             .setOngoing(true)
             .build()
@@ -212,6 +266,7 @@ class VerveBleService : Service() {
     private fun disconnectWatch() {
         isConnected = false
         writeChar = null
+        lastRttMs = -1L
         gatt?.disconnect()
         gatt?.close()
         gatt = null
@@ -232,11 +287,13 @@ class VerveBleService : Service() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 reconnectAttempt = 0
-                updateStatus("Connected — negotiating speed...")
+                updateStatus("Connected — boosting BLE speed...")
+                g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
                 g.requestMtu(247)
             } else {
                 isConnected = false
                 writeChar = null
+                lastRttMs = -1L
                 if (!userDisconnected && prefs.autoReconnect) {
                     scheduleReconnect()
                 } else {
@@ -247,6 +304,7 @@ class VerveBleService : Service() {
 
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
             maxWriteBytes = if (status == BluetoothGatt.GATT_SUCCESS && mtu >= 243) 240 else 20
+            maxWriteBytesInfo = maxWriteBytes
             g.discoverServices()
         }
 
@@ -273,8 +331,12 @@ class VerveBleService : Service() {
                 }
             }
             isConnected = writeChar != null
-            updateStatus("Ready (${maxWriteBytes}B writes)")
-            workerHandler.postDelayed({ sendRaw(VerveProtocol.timeSync0x68()) }, 500)
+            updateStatus("Ready · ${maxWriteBytes}B writes")
+            workerHandler.postDelayed({
+                sendRaw(VerveProtocol.timeSync0x68())
+                lastPingSentMs = System.currentTimeMillis()
+                sendRaw(VerveProtocol.keepalive0x6D())
+            }, 500)
         }
 
         @Suppress("DEPRECATION")
@@ -298,13 +360,34 @@ class VerveBleService : Service() {
         val type = bytes[4].toInt() and 0xFF
         val cmd = bytes[5].toInt() and 0xFF
 
-        if (type == 0x04 && cmd == 0x83) {
-            ack83Latch?.countDown()
-        } else if (type == 0x01 && cmd == 0x86) {
-            lastAck86Seq = seq
-            ack86Latch?.countDown()
-        } else if (type == 0x01 && cmd == 0x84) {
-            sendRaw(VerveProtocol.ack(seq, 0x84))
+        when {
+            type == 0x04 && cmd == 0x83 -> ack83Latch?.countDown()
+            type == 0x04 && cmd == 0x6B -> ack6BLatch?.countDown()
+            type == 0x04 && cmd == 0x6D -> {
+                if (lastPingSentMs > 0L) {
+                    lastRttMs = System.currentTimeMillis() - lastPingSentMs
+                    notifyUi()
+                }
+            }
+            type == 0x01 && cmd == 0x86 -> {
+                lastAck86Seq = seq
+                ack86Latch?.countDown()
+            }
+            type == 0x01 -> {
+                // Two-way watch -> phone event: always ACK so the watch never loops/hangs
+                sendRaw(VerveProtocol.ack(seq, cmd))
+                val ts = timeFmt.format(Date())
+                val payloadPreview = bytes.drop(10).take(6)
+                    .joinToString(" ") { String.format(Locale.US, "%02X", it.toInt() and 0xFF) }
+                val cmdHex = String.format(Locale.US, "0x%02X", cmd)
+                lastWatchEvent = "$ts · Watch→Phone $cmdHex [$payloadPreview]"
+
+                // If watch sends bidirectional event 0x74, optionally refresh the current turn instantly
+                if (cmd == 0x74 && prefs.twoWayRefreshOn0x74) {
+                    sendLiveText0x6B(lastTurn, force = true)
+                }
+                notifyUi()
+            }
         }
     }
 
@@ -323,58 +406,137 @@ class VerveBleService : Service() {
                 g.writeCharacteristic(ch)
             }
             if (ok) return true
-            try { Thread.sleep(5L) } catch (_: InterruptedException) { return false }
+            try { Thread.sleep(2L) } catch (_: InterruptedException) { return false }
         }
         return false
     }
 
-    private fun triggerBuzzPattern(pulses: Int, label: String? = null) {
-        if (!isConnected) {
-            if (label != null) updateStatus("Connect watch first")
-            return
-        }
-        workerHandler.post {
-            if (label != null) updateStatus("Buzz: $label")
-            for (i in 0 until pulses) {
-                sendRaw(VerveProtocol.findWatch0x0B())
-                if (i < pulses - 1) {
-                    try { Thread.sleep(900L) } catch (_: InterruptedException) { break }
-                }
-            }
+    private fun shortArrowFor(maneuver: ManeuverType): String = when (maneuver) {
+        ManeuverType.STRAIGHT -> "↑"
+        ManeuverType.SLIGHT_LEFT -> "↖"
+        ManeuverType.LEFT -> "←"
+        ManeuverType.SHARP_LEFT -> "↙"
+        ManeuverType.SLIGHT_RIGHT -> "↗"
+        ManeuverType.RIGHT -> "→"
+        ManeuverType.SHARP_RIGHT -> "↘"
+        ManeuverType.U_TURN_LEFT -> "↶"
+        ManeuverType.U_TURN_RIGHT -> "↷"
+        ManeuverType.ROUNDABOUT -> "↻"
+        ManeuverType.ARRIVE -> "◎"
+    }
+
+    private fun milestoneBucket(meters: Int): Int = when {
+        meters <= 60 -> 50
+        meters <= 120 -> 100
+        meters <= 220 -> 200
+        meters <= 320 -> 300
+        meters <= 520 -> 500
+        meters <= 1050 -> 1000
+        else -> 2000
+    }
+
+    private fun pulseCountFor(meters: Int): Int {
+        if (!prefs.escalatingBuzz) return 1
+        return when {
+            meters <= 60 -> 3   // Imminent turn (50m / NOW): 3 crisp self-stopping buzzes
+            meters <= 120 -> 2  // Approaching turn (100m): 2 quick self-stopping buzzes
+            else -> 1           // Far milestone (1km / 500m / 300m / 200m): 1 gentle buzz
         }
     }
 
-    private fun pulseCountFor(maneuver: ManeuverType): Int = when (maneuver) {
-        ManeuverType.LEFT, ManeuverType.SLIGHT_LEFT, ManeuverType.SHARP_LEFT -> 1
-        ManeuverType.RIGHT, ManeuverType.SLIGHT_RIGHT, ManeuverType.SHARP_RIGHT -> 2
-        ManeuverType.U_TURN_LEFT, ManeuverType.U_TURN_RIGHT, ManeuverType.ROUNDABOUT -> 3
-        ManeuverType.ARRIVE -> 2
-        ManeuverType.STRAIGHT -> 1
+    private fun sendLiveText0x6B(state: NavState, force: Boolean) {
+        if (!isConnected) {
+            if (force) updateStatus("Connect watch first")
+            return
+        }
+        if (uploading.get()) return
+        val now = System.currentTimeMillis()
+        val distText = HudRenderer.formatDistance(state.distanceMeters, prefs.useMph)
+        val road = state.roadName.ifBlank { "Ahead" }
+        val key = "${state.maneuver}|$distText|$road"
+        val milestone = milestoneBucket(state.distanceMeters)
+        val milestoneKey = "${state.maneuver}|$road|$milestone"
+
+        if (!force) {
+            if (key == lastFastTextKey || now - lastFastTextTimeMs < prefs.fastTextCooldownMs) return
+            if (prefs.smartMilestones && milestoneKey == lastMilestoneKey) return
+        }
+
+        val pulses = if (force) 1 else pulseCountFor(state.distanceMeters)
+        val urgencySuffix = when {
+            !force && state.distanceMeters <= 60 -> " NOW"
+            !force && state.distanceMeters <= 120 -> " !"
+            else -> ""
+        }
+        val title = "${shortArrowFor(state.maneuver)} $distText$urgencySuffix"
+        val remStr = if (state.remainingKm > 0.0) {
+            if (prefs.useMph) String.format(Locale.US, "%.1f mi", state.remainingKm * 0.621371)
+            else String.format(Locale.US, "%.1f km", state.remainingKm)
+        } else ""
+        val bodyParts = mutableListOf(road)
+        if (state.etaMinutes.isNotBlank()) bodyParts.add(state.etaMinutes)
+        if (remStr.isNotEmpty()) bodyParts.add(remStr)
+        if (state.eta.isNotBlank() && state.eta != "--:--") bodyParts.add("ETA ${state.eta}")
+        val body = bodyParts.joinToString(" | ")
+        val appId = prefs.notifyAppId
+
+        workerHandler.post {
+            val started = System.currentTimeMillis()
+            var anyAcked = false
+            var sentOk = true
+
+            // Escalating safe buzz: repeats 0x6B (each stops cleanly on its own, never gets stuck like 0x0B)
+            for (p in 1..pulses) {
+                val writes = VerveProtocol.notification0x6B(title, body, appId = appId, maxWriteBytes = maxWriteBytes)
+                val latch = CountDownLatch(1)
+                ack6BLatch = latch
+                for (chunk in writes) {
+                    if (!sendRaw(chunk)) sentOk = false
+                    if (writes.size > 1) try { Thread.sleep(2L) } catch (_: InterruptedException) {}
+                }
+                if (!sentOk) {
+                    updateStatus("0x6B write failed")
+                    return@post
+                }
+                if (latch.await(1500, TimeUnit.MILLISECONDS)) anyAcked = true
+                if (p < pulses) {
+                    val gapMs = if (pulses >= 3) 650L else 850L
+                    try { Thread.sleep(gapMs) } catch (_: InterruptedException) {}
+                }
+            }
+
+            lastFastTextTimeMs = System.currentTimeMillis()
+            lastFastTextKey = key
+            lastMilestoneKey = milestoneKey
+            turnsSentCount++
+            val ms = lastFastTextTimeMs - started
+            val pulseNote = if (pulses > 1) " · ${pulses}× buzz" else ""
+            updateStatus(if (anyAcked) "Instant 0x6B: $title (${ms}ms$pulseNote)" else "Instant 0x6B sent: $title$pulseNote")
+        }
     }
 
     private fun handleTurnUpdate(state: NavState) {
         if (!isConnected) return
         val p = prefs
-        val turnKey = "${state.maneuver}:${state.roadName}"
 
-        // Instant (<0.1s) haptic direction buzz when approaching turn — zero flash wear
-        if (p.vibrateOnTurn && state.distanceMeters <= p.vibrateDistanceMeters && vibratedForRoad != turnKey) {
-            vibratedForRoad = turnKey
-            if (state.maneuver != ManeuverType.STRAIGHT) {
-                triggerBuzzPattern(pulseCountFor(state.maneuver))
-            }
+        // 1) Always send instant 0x6B first so the escalating wrist buzz hits right away (zero stuck 0x0B alarm)
+        if (p.updateMode == "fast" || p.updateMode == "hybrid") {
+            sendLiveText0x6B(state, force = false)
         }
 
-        // Pre-lookahead: upload the upcoming turn immediately when maneuver or road changes
-        val changed = state.maneuver != lastUploadedManeuver || state.roadName != lastUploadedRoad
-        val elapsed = System.currentTimeMillis() - lastUploadTimeMs
-        if (changed) {
-            if (elapsed >= p.minCooldownMs) {
-                enqueueUpload(state, force = false)
-            } else {
-                pendingUpload = state
-                mainHandler.removeCallbacks(delayedUploadRunnable)
-                mainHandler.postDelayed(delayedUploadRunnable, maxOf(250L, p.minCooldownMs - elapsed))
+        // 2) Auto-update the big amber 0x83 watch face early (before 100m, or right when a new turn starts)
+        if (p.updateMode == "hud" || p.updateMode == "hybrid") {
+            val turnChanged = state.maneuver != lastUploadedManeuver || state.roadName != lastUploadedRoad
+            val enteringPreloadWindow = state.distanceMeters <= p.autoUpdateAtMeters
+            val elapsed = System.currentTimeMillis() - lastUploadTimeMs
+            if (turnChanged && (enteringPreloadWindow || state.distanceMeters > p.autoUpdateAtMeters + 150)) {
+                if (elapsed >= p.minCooldownMs) {
+                    enqueueUpload(state, force = false)
+                } else {
+                    pendingUpload = state
+                    mainHandler.removeCallbacks(delayedUploadRunnable)
+                    mainHandler.postDelayed(delayedUploadRunnable, maxOf(250L, p.minCooldownMs - elapsed))
+                }
             }
         }
     }
@@ -398,19 +560,20 @@ class VerveBleService : Service() {
     private fun performUpload(state: NavState) {
         try {
             val started = System.currentTimeMillis()
+            gatt?.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
             val bmp = HudRenderer.render(state, prefs, drawClockGuide = false)
             lastPreview = HudRenderer.render(state, prefs, drawClockGuide = prefs.clockZone == "top")
             val payload = VerveProtocol.encodeBitmapToBgr565Payload(bmp)
             val blocks = VerveProtocol.splitPayloadIntoBlocks(payload)
 
-            updateStatus("Sending ${state.instruction} (${blocks.size} blocks)...")
+            updateStatus("Uploading big arrow HUD (${blocks.size} blocks)...")
 
             val latch86 = CountDownLatch(1)
             ack86Latch = latch86
             sendRaw(VerveProtocol.slotInfoQuery0x86())
             if (latch86.await(1500, TimeUnit.MILLISECONDS)) {
                 sendRaw(VerveProtocol.ack(lastAck86Seq, 0x86))
-                Thread.sleep(40)
+                Thread.sleep(30)
             }
 
             for ((idx, pair) in blocks.withIndex()) {
@@ -420,7 +583,7 @@ class VerveBleService : Service() {
                 ack83Latch = latch
                 for (chunk in writes) {
                     sendRaw(chunk)
-                    Thread.sleep(if (maxWriteBytes >= 240) 4L else 7L)
+                    Thread.sleep(if (maxWriteBytes >= 240) 1L else 5L)
                 }
                 if (!latch.await(4500, TimeUnit.MILLISECONDS)) {
                     updateStatus("Timeout on block ${idx + 1}/${blocks.size}")
@@ -432,8 +595,9 @@ class VerveBleService : Service() {
             lastUploadTimeMs = System.currentTimeMillis()
             lastUploadedManeuver = state.maneuver
             lastUploadedRoad = state.roadName
+            turnsSentCount++
             val secs = String.format(Locale.US, "%.1f", (lastUploadTimeMs - started) / 1000.0)
-            updateStatus("${state.instruction} · ${state.roadName} (${secs}s)")
+            updateStatus("Big HUD updated: ${state.instruction} (${secs}s)")
         } catch (e: Exception) {
             updateStatus("Upload error: ${e.message}")
         } finally {

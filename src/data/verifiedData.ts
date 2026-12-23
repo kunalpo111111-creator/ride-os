@@ -207,15 +207,15 @@ export const VERIFIED_EVIDENCE: EvidenceItem[] = [
   },
   {
     id: 'ev-notification-opcode',
-    topic: 'Notification Alert Text Opcode',
+    topic: 'Instant Text Notification Push (0x6B) — Live Photo Verified',
     category: 'BLE GATT',
-    status: 'unverified',
+    status: 'verified',
     finding:
-      'The text notification push opcode was not included in btsnoop_hci_202612222211.cfa because no notification test was triggered during that capture.',
-    evidence: 'User confirmed notification test was skipped during the M31s capture.',
-    sourceLabel: 'Pending 1-notification HCI capture',
+      'TX 0x6B pushes instant alerts over B002 with zero flash wear: [ts u32 LE] [appId u8] [0x02] [0x01 titleLen titleUTF8] [0x02 bodyLen bodyUTF8]. Live watch photos confirmed: Unicode arrows (→) render cleanly; appId 0x01 triggers the full-screen incoming Call alert (green phone icon, title only); appId 0x06 triggers a standard message card with one clean gentle buzz, full body text, and 1/5 history. TX 0x0B triggers a continuous Find-My-Watch alarm until the physical button is pressed (unsafe for auto turn pulses).',
+    evidence: 'Decoded from btsnoop_hci_202612231304.cfa and confirmed live via Web Bluetooth + real watch photos.',
+    sourceLabel: 'User HCI capture & live watch photos',
     implication:
-      'Capturing one SMS/Gmail/WhatsApp alert will reveal the fast (<100 byte) text opcode, which is ideal for live speed/distance/ETA updates without repeatedly writing watch-face flash.',
+      'Use 0x6B (appId 0x06, Unicode arrows) for instant countdown updates + one clean buzz, paired with pre-loaded 0x83 arrow watch faces for large glanceable visuals at riding speed.',
   },
   {
     id: 'ev-pcb-display-ic',

@@ -145,4 +145,90 @@ export const WATCH_FACE_COMMANDS = {
     new Uint8Array([
       0x00, 0xfc, 0x00, seq & 0xff, 0x04, 0x84, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     ]),
+  findWatch: new Uint8Array([
+    0x00, 0xfc, 0x00, 0x00, 0x01, 0x0b, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  ]),
 };
+
+function truncateUtf8(input: string, maxBytes: number): Uint8Array {
+  const enc = new TextEncoder();
+  const raw = enc.encode(input);
+  if (raw.length <= maxBytes) return raw;
+  let end = maxBytes;
+  while (end > 0 && (raw[end] & 0xc0) === 0x80) end--;
+  return raw.subarray(0, end);
+}
+
+/**
+ * Verified instant text notification push (cmd 0x6B, ~0.5s ACK, zero flash wear).
+ * Byte layout verified from Facebook alert in btsnoop_hci_202612231304.cfa:
+ *   [ts u32 LE] [appId u8] [0x02] [0x01 titleLen titleUTF8] [0x02 bodyLen bodyUTF8]
+ */
+export function build0x6BNotificationWrites(
+  title: string,
+  body: string,
+  appId = 0x06,
+  maxWriteBytes = 240,
+  nowEpochSec = Math.floor(Date.now() / 1000)
+): Uint8Array[] {
+  const titleBytes = truncateUtf8(title.trim() || 'Nav', 40);
+  const bodyBytes = truncateUtf8(body.trim() || ' ', 120);
+  const payloadLen = 4 + 1 + 1 + 2 + titleBytes.length + 2 + bodyBytes.length;
+  const payload = new Uint8Array(payloadLen);
+  let p = 0;
+  payload[p++] = nowEpochSec & 0xff;
+  payload[p++] = (nowEpochSec >> 8) & 0xff;
+  payload[p++] = (nowEpochSec >> 16) & 0xff;
+  payload[p++] = (nowEpochSec >> 24) & 0xff;
+  payload[p++] = appId & 0xff;
+  payload[p++] = 0x02;
+  payload[p++] = 0x01;
+  payload[p++] = titleBytes.length;
+  payload.set(titleBytes, p);
+  p += titleBytes.length;
+  payload[p++] = 0x02;
+  payload[p++] = bodyBytes.length;
+  payload.set(bodyBytes, p);
+
+  const remaining = Math.max(0, payload.length - 10);
+  const extraFrames = Math.ceil(remaining / 19);
+  const totalFrames = 1 + extraFrames;
+  const frames: Uint8Array[] = [];
+
+  const f0 = new Uint8Array(20);
+  f0[0] = 0x00;
+  f0[1] = 0xfc;
+  f0[2] = Math.min(extraFrames, 0xff);
+  f0[3] = 0x00;
+  f0[4] = 0x01;
+  f0[5] = 0x6b;
+  f0[6] = 0x00;
+  f0[7] = 0x00;
+  f0[8] = payload.length & 0xff;
+  f0[9] = (payload.length >> 8) & 0xff;
+  f0.set(payload.subarray(0, Math.min(10, payload.length)), 10);
+  frames.push(f0);
+
+  let cursor = 10;
+  for (let i = 1; i < totalFrames; i++) {
+    const f = new Uint8Array(20);
+    f[0] = Math.min(i, 0xfe);
+    const slice = payload.subarray(cursor, Math.min(cursor + 19, payload.length));
+    f.set(slice, 1);
+    cursor += slice.length;
+    frames.push(f);
+  }
+
+  const perWrite = Math.max(1, Math.floor(maxWriteBytes / 20));
+  const writes: Uint8Array[] = [];
+  for (let i = 0; i < frames.length; i += perWrite) {
+    const chunk = frames.slice(i, i + perWrite);
+    const combined = new Uint8Array(chunk.length * 20);
+    for (let j = 0; j < chunk.length; j++) {
+      combined.set(chunk[j], j * 20);
+    }
+    writes.push(combined);
+  }
+  return writes;
+}
+

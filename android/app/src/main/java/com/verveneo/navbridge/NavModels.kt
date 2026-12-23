@@ -22,7 +22,9 @@ data class NavState(
     val distanceMeters: Int = 220,
     val roadName: String = "FC Road",
     val remainingKm: Double = 4.2,
-    val eta: String = "--:--"
+    val eta: String = "--:--",
+    val etaMinutes: String = "",
+    val sourceApp: String = "Demo"
 )
 
 data class HudPrefs(
@@ -30,9 +32,14 @@ data class HudPrefs(
     val glanceMode: Boolean = true,
     val useMph: Boolean = false,
     val clockZone: String = "top",
-    val vibrateOnTurn: Boolean = true,
-    val vibrateDistanceMeters: Int = 150,
-    val minCooldownMs: Long = 12000L,
+    val minCooldownMs: Long = 15000L,
+    val fastTextCooldownMs: Long = 1500L,
+    val notifyAppId: Int = 0x06, // 0x06 = message card (self-stopping buzz, full text), 0x01 = call alert (title only)
+    val updateMode: String = "hybrid", // "hybrid" (instant 0x6B + auto 0x83 before 100m), "fast", "hud"
+    val autoUpdateAtMeters: Int = 250, // Auto-push big 0x83 arrow before reaching 100m
+    val escalatingBuzz: Boolean = true, // 1x far, 2x at 100m, 3x at 50m (safe self-stopping 0x6B pulses)
+    val smartMilestones: Boolean = true, // Alert at 1000/500/300/200/100/50m instead of spamming
+    val twoWayRefreshOn0x74: Boolean = true, // Re-push current turn instantly when watch sends 0x74
     val autoReconnect: Boolean = true
 ) {
     fun save(context: Context) {
@@ -42,9 +49,14 @@ data class HudPrefs(
             .putBoolean("glanceMode", glanceMode)
             .putBoolean("useMph", useMph)
             .putString("clockZone", clockZone)
-            .putBoolean("vibrateOnTurn", vibrateOnTurn)
-            .putInt("vibrateDistanceMeters", vibrateDistanceMeters)
             .putLong("minCooldownMs", minCooldownMs)
+            .putLong("fastTextCooldownMs", fastTextCooldownMs)
+            .putInt("notifyAppId", notifyAppId)
+            .putString("updateMode", updateMode)
+            .putInt("autoUpdateAtMeters", autoUpdateAtMeters)
+            .putBoolean("escalatingBuzz", escalatingBuzz)
+            .putBoolean("smartMilestones", smartMilestones)
+            .putBoolean("twoWayRefreshOn0x74", twoWayRefreshOn0x74)
             .putBoolean("autoReconnect", autoReconnect)
             .apply()
     }
@@ -59,9 +71,14 @@ data class HudPrefs(
                 glanceMode = sp.getBoolean("glanceMode", true),
                 useMph = sp.getBoolean("useMph", false),
                 clockZone = sp.getString("clockZone", "top") ?: "top",
-                vibrateOnTurn = sp.getBoolean("vibrateOnTurn", true),
-                vibrateDistanceMeters = sp.getInt("vibrateDistanceMeters", 150),
-                minCooldownMs = sp.getLong("minCooldownMs", 12000L),
+                minCooldownMs = sp.getLong("minCooldownMs", 15000L),
+                fastTextCooldownMs = sp.getLong("fastTextCooldownMs", 1500L),
+                notifyAppId = sp.getInt("notifyAppId", 0x06),
+                updateMode = sp.getString("updateMode", "hybrid") ?: "hybrid",
+                autoUpdateAtMeters = sp.getInt("autoUpdateAtMeters", 250),
+                escalatingBuzz = sp.getBoolean("escalatingBuzz", true),
+                smartMilestones = sp.getBoolean("smartMilestones", true),
+                twoWayRefreshOn0x74 = sp.getBoolean("twoWayRefreshOn0x74", true),
                 autoReconnect = sp.getBoolean("autoReconnect", true)
             )
         }
