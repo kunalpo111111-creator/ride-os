@@ -68,8 +68,8 @@ class MainActivity : AppCompatActivity() {
         previewImage = ImageView(this).apply {
             setBackgroundColor(Color.BLACK)
             layoutParams = LinearLayout.LayoutParams(420, 490)
-            refreshPreview()
         }
+        refreshPreview()
         previewWrap.addView(previewImage)
 
         val connectBtn = Button(this).apply {
