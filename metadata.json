@@ -1,0 +1,6 @@
+{
+  "name": "Verve Neo Lab",
+  "description": "Motorcycle navigation HUD simulator, Web Bluetooth GATT packet workbench, and verified protocol dossier for the TAGG Verve Neo smartwatch.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
