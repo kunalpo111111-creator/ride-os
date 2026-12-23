@@ -22,6 +22,9 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import androidx.core.app.NotificationCompat
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -50,14 +53,44 @@ class VerveBleService : Service() {
         private const val NOTIF_ID = 4201
 
         private val DEMO_TURNS = listOf(
-            NavState(ManeuverType.RIGHT, "Turn right", 220, "FC Road", 14.6, "07:42", "Demo"),
-            NavState(ManeuverType.LEFT, "Turn left", 150, "Baner Rd", 11.2, "07:36", "Demo"),
-            NavState(ManeuverType.ROUNDABOUT, "Take 2nd exit", 300, "University Cir", 8.5, "07:29", "Demo"),
-            NavState(ManeuverType.U_TURN_LEFT, "Make a U-turn", 100, "Service Ln", 3.1, "07:18", "Demo"),
-            NavState(ManeuverType.ARRIVE, "Arrive ahead", 50, "Destination", 0.1, "07:12", "Demo")
+            NavState(ManeuverType.RIGHT, "Turn right", 220, "FC Road", 14.6, "07:42", "24 min", "Demo"),
+            NavState(ManeuverType.LEFT, "Turn left", 150, "Baner Rd", 11.2, "07:36", "18 min", "Demo"),
+            NavState(ManeuverType.ROUNDABOUT, "2nd exit", 300, "University Cir", 8.5, "07:29", "14 min", "Demo"),
+            NavState(ManeuverType.U_TURN_LEFT, "U-turn", 100, "Service Ln", 3.1, "07:18", "6 min", "Demo"),
+            NavState(ManeuverType.ARRIVE, "Arrive", 50, "Destination", 0.1, "07:12", "1 min", "Demo")
+        )
+
+        // Comprehensive 24-step simulated trip covering all 11 maneuver types + full distance/buzz countdowns
+        private val DEMO_TRIP = listOf(
+            NavState(ManeuverType.STRAIGHT, "Straight", 1200, "Mumbai-Pune Hwy", 8.4, "14:28", "18 min", "Demo Trip"),
+            NavState(ManeuverType.STRAIGHT, "Straight", 500, "Mumbai-Pune Hwy", 7.7, "14:28", "16 min", "Demo Trip"),
+            NavState(ManeuverType.SLIGHT_LEFT, "Keep left", 300, "Wakad Flyover", 7.1, "14:27", "15 min", "Demo Trip"),
+            NavState(ManeuverType.RIGHT, "Turn right", 400, "Jagtap Dairy Rd", 6.5, "14:27", "14 min", "Demo Trip"),
+            NavState(ManeuverType.RIGHT, "Turn right", 220, "Jagtap Dairy Rd", 6.3, "14:27", "13 min", "Demo Trip"),
+            NavState(ManeuverType.RIGHT, "Turn right", 100, "Jagtap Dairy Rd", 6.2, "14:27", "13 min", "Demo Trip"),
+            NavState(ManeuverType.RIGHT, "Turn right", 50, "Jagtap Dairy Rd", 6.1, "14:27", "13 min", "Demo Trip"),
+            NavState(ManeuverType.SLIGHT_RIGHT, "Keep right", 250, "Aundh Link Rd", 5.4, "14:26", "11 min", "Demo Trip"),
+            NavState(ManeuverType.SHARP_LEFT, "Sharp left", 200, "DP Road", 4.8, "14:26", "10 min", "Demo Trip"),
+            NavState(ManeuverType.SHARP_LEFT, "Sharp left", 100, "DP Road", 4.7, "14:26", "10 min", "Demo Trip"),
+            NavState(ManeuverType.SHARP_LEFT, "Sharp left", 50, "DP Road", 4.6, "14:26", "10 min", "Demo Trip"),
+            NavState(ManeuverType.ROUNDABOUT, "2nd exit", 300, "University Cir", 3.9, "14:25", "8 min", "Demo Trip"),
+            NavState(ManeuverType.ROUNDABOUT, "2nd exit", 150, "University Cir", 3.7, "14:25", "8 min", "Demo Trip"),
+            NavState(ManeuverType.ROUNDABOUT, "2nd exit", 50, "University Cir", 3.6, "14:25", "7 min", "Demo Trip"),
+            NavState(ManeuverType.LEFT, "Turn left", 220, "FC Road", 2.8, "14:25", "6 min", "Demo Trip"),
+            NavState(ManeuverType.LEFT, "Turn left", 100, "FC Road", 2.7, "14:25", "6 min", "Demo Trip"),
+            NavState(ManeuverType.LEFT, "Turn left", 50, "FC Road", 2.6, "14:25", "5 min", "Demo Trip"),
+            NavState(ManeuverType.SHARP_RIGHT, "Sharp right", 180, "JM Road", 1.9, "14:24", "4 min", "Demo Trip"),
+            NavState(ManeuverType.U_TURN_LEFT, "U-turn", 180, "Service Ln", 1.4, "14:24", "3 min", "Demo Trip"),
+            NavState(ManeuverType.U_TURN_LEFT, "U-turn", 80, "Service Ln", 1.3, "14:24", "3 min", "Demo Trip"),
+            NavState(ManeuverType.U_TURN_RIGHT, "U-turn right", 140, "Side Access Rd", 0.8, "14:23", "2 min", "Demo Trip"),
+            NavState(ManeuverType.ARRIVE, "Arrive", 120, "Destination", 0.1, "14:23", "1 min", "Demo Trip"),
+            NavState(ManeuverType.ARRIVE, "Arrive", 50, "Destination", 0.0, "14:23", "1 min", "Demo Trip"),
+            NavState(ManeuverType.ARRIVE, "Arrive", 0, "You arrived!", 0.0, "14:23", "0 min", "Demo Trip")
         )
 
         @Volatile var isConnected = false
+        @Volatile var isDemoTripRunning = false
+        @Volatile var demoTripProgress = ""
         @Volatile var statusText = "Idle — tap Connect"
         @Volatile var lastPreview: Bitmap? = null
         @Volatile var lastTurn: NavState = DEMO_TURNS[0]
@@ -68,6 +101,7 @@ class VerveBleService : Service() {
         @Volatile var maxWriteBytesInfo: Int = 240
         @Volatile var prefs: HudPrefs = HudPrefs()
         @Volatile private var demoIdx = 0
+        @Volatile private var demoTripIdx = 0
         @Volatile private var activeInstance: VerveBleService? = null
 
         var onStatusChanged: (() -> Unit)? = null
@@ -107,6 +141,7 @@ class VerveBleService : Service() {
     private var lastFastTextTimeMs = 0L
     private var lastFastTextKey: String = ""
     private var lastMilestoneKey: String = ""
+    private var lastPhoneBuzzKey: String = ""
     private var lastUploadedManeuver: ManeuverType? = null
     private var lastUploadedRoad: String = ""
 
@@ -136,6 +171,47 @@ class VerveBleService : Service() {
         }
     }
 
+    private val demoTripRunnable = object : Runnable {
+        override fun run() {
+            if (!isDemoTripRunning) return
+            if (demoTripIdx >= DEMO_TRIP.size) {
+                stopDemoTrip("Demo Trip finished (${DEMO_TRIP.size} situations)")
+                return
+            }
+            val step = DEMO_TRIP[demoTripIdx]
+            val stepNum = demoTripIdx + 1
+            demoTripProgress = "$stepNum/${DEMO_TRIP.size}"
+            val distStr = HudRenderer.formatDistance(step.distanceMeters, prefs.useMph)
+            val remStr = String.format(Locale.US, "%.1fkm", step.remainingKm)
+            lastTurn = step
+            lastRawMapsText = "[Demo Trip $demoTripProgress] ${step.instruction} $distStr · ${step.roadName} · ${step.etaMinutes} · $remStr · ETA ${step.eta}"
+            handleTurnUpdate(step)
+            updateStatus("Demo Trip $demoTripProgress: ${step.instruction} $distStr")
+            demoTripIdx++
+            mainHandler.postDelayed(this, 3500L)
+        }
+    }
+
+    private fun startDemoTrip() {
+        mainHandler.removeCallbacks(demoTripRunnable)
+        demoTripIdx = 0
+        lastFastTextKey = ""
+        lastMilestoneKey = ""
+        lastPhoneBuzzKey = ""
+        lastUploadedManeuver = null
+        lastUploadedRoad = ""
+        isDemoTripRunning = true
+        demoTripProgress = "1/${DEMO_TRIP.size}"
+        mainHandler.post(demoTripRunnable)
+    }
+
+    private fun stopDemoTrip(msg: String = "Demo Trip stopped") {
+        isDemoTripRunning = false
+        demoTripProgress = ""
+        mainHandler.removeCallbacks(demoTripRunnable)
+        updateStatus(msg)
+    }
+
     override fun onCreate() {
         super.onCreate()
         activeInstance = this
@@ -163,10 +239,13 @@ class VerveBleService : Service() {
             }
             "DISCONNECT" -> {
                 userDisconnected = true
+                if (isDemoTripRunning) stopDemoTrip("Disconnected — Demo Trip stopped")
                 mainHandler.removeCallbacks(reconnectRunnable)
                 mainHandler.removeCallbacks(delayedUploadRunnable)
                 disconnectWatch()
             }
+            "START_DEMO_TRIP" -> startDemoTrip()
+            "STOP_DEMO_TRIP" -> stopDemoTrip()
             "SYNC_TIME" -> {
                 if (isConnected) {
                     workerHandler.post {
@@ -182,7 +261,7 @@ class VerveBleService : Service() {
                 val next = DEMO_TURNS[demoIdx]
                 lastTurn = next
                 lastRawMapsText = "[Demo] ${next.instruction} · ${HudRenderer.formatDistance(next.distanceMeters, prefs.useMph)} · ${next.roadName}"
-                if (isConnected) sendLiveText0x6B(next, force = true)
+                handleTurnUpdate(next)
                 notifyUi()
             }
             "TEST_0X6B" -> sendLiveText0x6B(lastTurn, force = true)
@@ -203,6 +282,8 @@ class VerveBleService : Service() {
 
     override fun onDestroy() {
         activeInstance = null
+        isDemoTripRunning = false
+        mainHandler.removeCallbacks(demoTripRunnable)
         mainHandler.removeCallbacks(keepaliveRunnable)
         mainHandler.removeCallbacks(reconnectRunnable)
         mainHandler.removeCallbacks(delayedUploadRunnable)
@@ -444,6 +525,33 @@ class VerveBleService : Service() {
         }
     }
 
+    private fun triggerPhoneBuzz(state: NavState) {
+        if (!prefs.phoneEscalatingBuzz) return
+        val milestone = milestoneBucket(state.distanceMeters)
+        val key = "${state.maneuver}|${state.roadName}|$milestone"
+        if (key == lastPhoneBuzzKey) return
+        lastPhoneBuzzKey = key
+
+        val timings = when {
+            state.distanceMeters <= 60 -> longArrayOf(0, 220, 110, 220, 110, 320) // 3× strong turn-now buzz
+            state.distanceMeters <= 120 -> longArrayOf(0, 200, 120, 220)          // 2× approaching 100m buzz
+            else -> longArrayOf(0, 160)                                            // 1× gentle heads-up buzz
+        }
+        try {
+            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
+                vm.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+            }
+            if (vibrator.hasVibrator()) {
+                vibrator.vibrate(VibrationEffect.createWaveform(timings, -1))
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     private fun sendLiveText0x6B(state: NavState, force: Boolean) {
         if (!isConnected) {
             if (force) updateStatus("Connect watch first")
@@ -516,15 +624,19 @@ class VerveBleService : Service() {
     }
 
     private fun handleTurnUpdate(state: NavState) {
-        if (!isConnected) return
         val p = prefs
 
-        // 1) Always send instant 0x6B first so the escalating wrist buzz hits right away (zero stuck 0x0B alarm)
+        // 0) Escalating phone vibration in pocket/mount (1x -> 2x at 100m -> 3x at 50m, ZERO watch popup overlap)
+        triggerPhoneBuzz(state)
+
+        if (!isConnected) return
+
+        // 1) Optional watch 0x6B text notification (only in "fast" or "hybrid" — stock firmware always overlays screen)
         if (p.updateMode == "fast" || p.updateMode == "hybrid") {
             sendLiveText0x6B(state, force = false)
         }
 
-        // 2) Auto-update the big amber 0x83 watch face early (before 100m, or right when a new turn starts)
+        // 2) Auto-update the big amber 0x83 watch face cleanly (no popup covering it in "hud" mode!)
         if (p.updateMode == "hud" || p.updateMode == "hybrid") {
             val turnChanged = state.maneuver != lastUploadedManeuver || state.roadName != lastUploadedRoad
             val enteringPreloadWindow = state.distanceMeters <= p.autoUpdateAtMeters

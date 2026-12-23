@@ -52,7 +52,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val title = TextView(this).apply {
-            text = "Verve Neo Nav v4.1 (Final)"
+            text = "Verve Neo Nav v4.3 (Final)"
             textSize = 23f
             setTextColor(Color.WHITE)
             setPadding(0, 0, 0, 6)
@@ -122,21 +122,27 @@ class MainActivity : AppCompatActivity() {
         }
         actionRow.addView(demoBtn)
         actionRow.addView(syncBtn)
+        val demoTripBtn = Button(this).apply {
+            text = demoTripLabel()
+            setOnClickListener {
+                sendAction(if (VerveBleService.isDemoTripRunning) "STOP_DEMO_TRIP" else "START_DEMO_TRIP")
+            }
+        }
 
         // Section 2: Navigation Engine
         val navHeader = sectionLabel("Navigation engine (saved automatically)")
         val modeBtn = Button(this).apply {
             fun label() = when (VerveBleService.prefs.updateMode) {
-                "fast" -> "Mode: FAST TEXT ONLY (0x6B — <0.3s)"
-                "hud" -> "Mode: BIG ARROW ONLY (0x83 — ~5–13s)"
-                else -> "Mode: HYBRID (Instant Buzz + Auto Big Arrow)"
+                "fast" -> "Mode: FAST TEXT (0x6B card — covers screen)"
+                "hybrid" -> "Mode: HYBRID (0x83 + 0x6B watch popup)"
+                else -> "Mode: BIG ARROW CLEAN (0x83 — no overlap)"
             }
             text = label()
             setOnClickListener {
                 val next = when (VerveBleService.prefs.updateMode) {
-                    "fast" -> "hybrid"
-                    "hybrid" -> "hud"
-                    else -> "fast"
+                    "hud" -> "hybrid"
+                    "hybrid" -> "fast"
+                    else -> "hud"
                 }
                 VerveBleService.updatePrefs(this@MainActivity, VerveBleService.prefs.copy(updateMode = next))
                 text = label()
@@ -157,8 +163,14 @@ class MainActivity : AppCompatActivity() {
                 text = label()
             }
         }
+        val phoneBuzzSwitch = makeSwitch(
+            "Phone escalating buzz (1× → 2× at 100m → 3× at 50m, no watch overlap)",
+            VerveBleService.prefs.phoneEscalatingBuzz
+        ) { checked ->
+            VerveBleService.updatePrefs(this, VerveBleService.prefs.copy(phoneEscalatingBuzz = checked))
+        }
         val escalatingSwitch = makeSwitch(
-            "Escalating turn buzz (1× → 2× at 100m → 3× at 50m)",
+            "Watch 0x6B escalating buzz (covers big arrow screen)",
             VerveBleService.prefs.escalatingBuzz
         ) { checked ->
             VerveBleService.updatePrefs(this, VerveBleService.prefs.copy(escalatingBuzz = checked))
@@ -292,9 +304,11 @@ class MainActivity : AppCompatActivity() {
         root.addView(fastTextBtn)
         root.addView(pushBtn)
         root.addView(actionRow)
+        root.addView(demoTripBtn)
         root.addView(navHeader)
         root.addView(modeBtn)
         root.addView(appIdBtn)
+        root.addView(phoneBuzzSwitch)
         root.addView(escalatingSwitch)
         root.addView(preloadDistBtn)
         root.addView(milestoneSwitch)
@@ -321,6 +335,7 @@ class MainActivity : AppCompatActivity() {
         refreshStats()
         VerveBleService.onStatusChanged = {
             statusView.text = VerveBleService.statusText
+            demoTripBtn.text = demoTripLabel()
             watchEventView.text = VerveBleService.lastWatchEvent
             rawMapsView.text = VerveBleService.lastRawMapsText
             refreshStats()
@@ -333,6 +348,10 @@ class MainActivity : AppCompatActivity() {
         VerveBleService.onStatusChanged = null
         super.onDestroy()
     }
+
+    private fun demoTripLabel(): String =
+        if (VerveBleService.isDemoTripRunning) "Stop Demo Trip (${VerveBleService.demoTripProgress})"
+        else "Start Demo Trip (all 11 turns + buzzes)"
 
     private fun refreshStats() {
         val link = if (VerveBleService.isConnected) "Connected" else "Offline"

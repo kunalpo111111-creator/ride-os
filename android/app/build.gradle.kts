@@ -11,8 +11,8 @@ android {
         applicationId = "com.verveneo.navbridge"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "4.1"
+        versionCode = 9
+        versionName = "4.3"
     }
 
     buildTypes {

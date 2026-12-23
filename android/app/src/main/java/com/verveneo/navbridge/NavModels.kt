@@ -35,9 +35,10 @@ data class HudPrefs(
     val minCooldownMs: Long = 15000L,
     val fastTextCooldownMs: Long = 1500L,
     val notifyAppId: Int = 0x06, // 0x06 = message card (self-stopping buzz, full text), 0x01 = call alert (title only)
-    val updateMode: String = "hybrid", // "hybrid" (instant 0x6B + auto 0x83 before 100m), "fast", "hud"
+    val updateMode: String = "hud", // "hud" (Big Arrow Clean — zero popup overlap), "hybrid", "fast"
     val autoUpdateAtMeters: Int = 250, // Auto-push big 0x83 arrow before reaching 100m
-    val escalatingBuzz: Boolean = true, // 1x far, 2x at 100m, 3x at 50m (safe self-stopping 0x6B pulses)
+    val escalatingBuzz: Boolean = false, // Watch 0x6B buzz repeats (OFF by default — 0x6B covers the watch face!)
+    val phoneEscalatingBuzz: Boolean = true, // Escalating phone vibration (1x -> 2x at 100m -> 3x at 50m, zero watch overlap)
     val smartMilestones: Boolean = true, // Alert at 1000/500/300/200/100/50m instead of spamming
     val twoWayRefreshOn0x74: Boolean = true, // Re-push current turn instantly when watch sends 0x74
     val autoReconnect: Boolean = true
@@ -55,6 +56,7 @@ data class HudPrefs(
             .putString("updateMode", updateMode)
             .putInt("autoUpdateAtMeters", autoUpdateAtMeters)
             .putBoolean("escalatingBuzz", escalatingBuzz)
+            .putBoolean("phoneEscalatingBuzz", phoneEscalatingBuzz)
             .putBoolean("smartMilestones", smartMilestones)
             .putBoolean("twoWayRefreshOn0x74", twoWayRefreshOn0x74)
             .putBoolean("autoReconnect", autoReconnect)
@@ -62,7 +64,7 @@ data class HudPrefs(
     }
 
     companion object {
-        private const val PREFS_NAME = "verve_neo_nav_prefs"
+        private const val PREFS_NAME = "verve_neo_nav_prefs_v42"
 
         fun load(context: Context): HudPrefs {
             val sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -74,9 +76,10 @@ data class HudPrefs(
                 minCooldownMs = sp.getLong("minCooldownMs", 15000L),
                 fastTextCooldownMs = sp.getLong("fastTextCooldownMs", 1500L),
                 notifyAppId = sp.getInt("notifyAppId", 0x06),
-                updateMode = sp.getString("updateMode", "hybrid") ?: "hybrid",
+                updateMode = sp.getString("updateMode", "hud") ?: "hud",
                 autoUpdateAtMeters = sp.getInt("autoUpdateAtMeters", 250),
-                escalatingBuzz = sp.getBoolean("escalatingBuzz", true),
+                escalatingBuzz = sp.getBoolean("escalatingBuzz", false),
+                phoneEscalatingBuzz = sp.getBoolean("phoneEscalatingBuzz", true),
                 smartMilestones = sp.getBoolean("smartMilestones", true),
                 twoWayRefreshOn0x74 = sp.getBoolean("twoWayRefreshOn0x74", true),
                 autoReconnect = sp.getBoolean("autoReconnect", true)
