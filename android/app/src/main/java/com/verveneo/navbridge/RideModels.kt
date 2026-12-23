@@ -326,3 +326,194 @@ object FuelLogStore {
         return FuelSummary(sorted.size, totalL, totalC, distKm, avgKmL, costPerKm)
     }
 }
+
+data class TripRecord(
+    val id: Long,
+    val title: String,
+    val leftFromHome: Boolean,
+    val arrivedHome: Boolean,
+    val startMs: Long,
+    val endMs: Long,
+    val movingSec: Long,
+    val stoppedSec: Long,
+    val stopCount: Int,
+    val longestStopSec: Long,
+    val distanceKm: Double,
+    val avgSpeedKmh: Int,
+    val maxSpeedKmh: Int,
+    val potholeCount: Int,
+    val hardBrakeCount: Int,
+    val maxLeanDeg: Int,
+    val fuelStopCount: Int,
+    val estimatedSec: Long
+)
+
+object TripLogStore {
+    private const val PREFS_NAME = "rideos_trips_v1"
+    private const val KEY_TRIPS = "trips_json"
+    private const val MAX_TRIPS = 40
+
+    fun loadTrips(context: Context): List<TripRecord> {
+        return try {
+            val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_TRIPS, "[]") ?: "[]"
+            val arr = JSONArray(raw)
+            val list = ArrayList<TripRecord>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                list.add(
+                    TripRecord(
+                        id = o.optLong("id", System.currentTimeMillis() + i),
+                        title = o.optString("title", "Ride"),
+                        leftFromHome = o.optBoolean("leftHome", false),
+                        arrivedHome = o.optBoolean("arrHome", false),
+                        startMs = o.optLong("startMs", 0L),
+                        endMs = o.optLong("endMs", 0L),
+                        movingSec = o.optLong("movingSec", 0L),
+                        stoppedSec = o.optLong("stoppedSec", 0L),
+                        stopCount = o.optInt("stopCount", 0),
+                        longestStopSec = o.optLong("longestStopSec", 0L),
+                        distanceKm = o.optDouble("distKm", 0.0),
+                        avgSpeedKmh = o.optInt("avgSpd", 0),
+                        maxSpeedKmh = o.optInt("maxSpd", 0),
+                        potholeCount = o.optInt("potholes", 0),
+                        hardBrakeCount = o.optInt("brakes", 0),
+                        maxLeanDeg = o.optInt("maxLean", 0),
+                        fuelStopCount = o.optInt("fuelStops", 0),
+                        estimatedSec = o.optLong("estSec", 0L)
+                    )
+                )
+            }
+            list.sortedByDescending { it.startMs }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun saveTrips(context: Context, trips: List<TripRecord>) {
+        try {
+            val arr = JSONArray()
+            trips.take(MAX_TRIPS).forEach { t ->
+                arr.put(
+                    JSONObject().apply {
+                        put("id", t.id)
+                        put("title", t.title)
+                        put("leftHome", t.leftFromHome)
+                        put("arrHome", t.arrivedHome)
+                        put("startMs", t.startMs)
+                        put("endMs", t.endMs)
+                        put("movingSec", t.movingSec)
+                        put("stoppedSec", t.stoppedSec)
+                        put("stopCount", t.stopCount)
+                        put("longestStopSec", t.longestStopSec)
+                        put("distKm", t.distanceKm)
+                        put("avgSpd", t.avgSpeedKmh)
+                        put("maxSpd", t.maxSpeedKmh)
+                        put("potholes", t.potholeCount)
+                        put("brakes", t.hardBrakeCount)
+                        put("maxLean", t.maxLeanDeg)
+                        put("fuelStops", t.fuelStopCount)
+                        put("estSec", t.estimatedSec)
+                    }
+                )
+            }
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_TRIPS, arr.toString())
+                .apply()
+        } catch (_: Exception) {
+        }
+    }
+
+    fun addTrip(context: Context, trip: TripRecord): List<TripRecord> {
+        val next = (listOf(trip) + loadTrips(context)).sortedByDescending { it.startMs }.take(MAX_TRIPS)
+        saveTrips(context, next)
+        return next
+    }
+
+    fun deleteTrip(context: Context, id: Long): List<TripRecord> {
+        val next = loadTrips(context).filterNot { it.id == id }
+        saveTrips(context, next)
+        return next
+    }
+
+    fun clearAll(context: Context) {
+        saveTrips(context, emptyList())
+    }
+}
+
+data class SavedPlace(
+    val id: Long,
+    val label: String,
+    val tag: String, // "Office", "Friend", "Gym", "Other"
+    val lat: Double,
+    val lon: Double
+)
+
+object SavedPlacesStore {
+    private const val PREFS_NAME = "rideos_saved_places_v1"
+    private const val KEY_PLACES = "places_json"
+    private const val MAX_PLACES = 30
+
+    fun loadPlaces(context: Context): List<SavedPlace> {
+        return try {
+            val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_PLACES, "[]") ?: "[]"
+            val arr = JSONArray(raw)
+            val list = ArrayList<SavedPlace>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                list.add(
+                    SavedPlace(
+                        id = o.optLong("id", System.currentTimeMillis() + i),
+                        label = o.optString("label", "Saved Place"),
+                        tag = o.optString("tag", "Other"),
+                        lat = o.optDouble("lat", 0.0),
+                        lon = o.optDouble("lon", 0.0)
+                    )
+                )
+            }
+            list
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun savePlaces(context: Context, places: List<SavedPlace>) {
+        try {
+            val arr = JSONArray()
+            places.take(MAX_PLACES).forEach { p ->
+                arr.put(
+                    JSONObject().apply {
+                        put("id", p.id)
+                        put("label", p.label)
+                        put("tag", p.tag)
+                        put("lat", p.lat)
+                        put("lon", p.lon)
+                    }
+                )
+            }
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_PLACES, arr.toString())
+                .apply()
+        } catch (_: Exception) {
+        }
+    }
+
+    fun addPlace(context: Context, place: SavedPlace): List<SavedPlace> {
+        val current = loadPlaces(context).filterNot {
+            GeoMath.distanceMeters(it.lat, it.lon, place.lat, place.lon) < 35.0 &&
+                it.label.equals(place.label, ignoreCase = true)
+        }
+        val next = (listOf(place) + current).take(MAX_PLACES)
+        savePlaces(context, next)
+        return next
+    }
+
+    fun deletePlace(context: Context, id: Long): List<SavedPlace> {
+        val next = loadPlaces(context).filterNot { it.id == id }
+        savePlaces(context, next)
+        return next
+    }
+}

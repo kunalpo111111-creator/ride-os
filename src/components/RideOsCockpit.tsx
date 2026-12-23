@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import {
+  Activity,
+  Bookmark,
   ChevronDown,
   ChevronUp,
   Clock,
@@ -80,7 +82,7 @@ interface PlaceMatch {
   subtitle: string;
   lat: number;
   lon: number;
-  source: 'Offline' | 'Live' | 'OSM' | 'Pin' | 'Recent';
+  source: 'Offline' | 'Live' | 'OSM' | 'Pin' | 'Recent' | 'Saved';
 }
 
 type VoiceVerbosity = 'detailed' | 'compact' | 'quiet';
@@ -96,7 +98,40 @@ const DEFAULT_HOME = {
 
 const RECENT_KEY = 'rideos_recent_places_v1';
 const FUEL_KEY = 'rideos_fuel_v1';
+const TRIPS_KEY = 'rideos_trips_v1';
+const SAVED_PLACES_KEY = 'rideos_saved_places_v1';
+const MAX_SAVED_PLACES = 30;
+const MAX_SAVED_TRIPS = 40;
 const OSM_TILES = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+
+type SavedPlaceTag = 'Office' | 'Friend' | 'Gym' | 'Other';
+
+interface SavedPlace {
+  id: number;
+  label: string;
+  tag: SavedPlaceTag;
+  lat: number;
+  lon: number;
+}
+
+function loadSavedPlaces(): SavedPlace[] {
+  try {
+    const raw = localStorage.getItem(SAVED_PLACES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.slice(0, MAX_SAVED_PLACES) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveSavedPlaces(places: SavedPlace[]) {
+  try {
+    localStorage.setItem(SAVED_PLACES_KEY, JSON.stringify(places.slice(0, MAX_SAVED_PLACES)));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 interface FuelStop {
   id: number;
@@ -159,6 +194,71 @@ function formatStopTime(ts: number): string {
     hour: 'numeric',
     minute: '2-digit',
     hour12: true,
+  });
+}
+
+interface TripRecord {
+  id: number;
+  title: string;
+  leftFromHome: boolean;
+  arrivedHome: boolean;
+  startMs: number;
+  endMs: number;
+  movingSec: number;
+  stoppedSec: number;
+  stopCount: number;
+  longestStopSec: number;
+  distanceKm: number;
+  avgSpeedKmh: number;
+  maxSpeedKmh: number;
+  potholeCount: number;
+  hardBrakeCount: number;
+  maxLeanDeg: number;
+  fuelStopCount: number;
+  estimatedSec: number;
+}
+
+function loadTrips(): TripRecord[] {
+  try {
+    const raw = localStorage.getItem(TRIPS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.slice(0, MAX_SAVED_TRIPS) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveTrips(trips: TripRecord[]) {
+  try {
+    localStorage.setItem(TRIPS_KEY, JSON.stringify(trips.slice(0, MAX_SAVED_TRIPS)));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function formatDurationCompact(sec: number): string {
+  const s = Math.max(0, Math.round(sec));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m`;
+  if (m > 0) return `${m}m`;
+  return `${rem}s`;
+}
+
+function formatTripClock(ts: number): string {
+  return new Date(ts).toLocaleTimeString('en-IN', {
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+  });
+}
+
+function formatTripDate(ts: number): string {
+  return new Date(ts).toLocaleDateString('en-IN', {
+    day: 'numeric',
+    month: 'short',
   });
 }
 
@@ -427,7 +527,84 @@ export function RideOsCockpit() {
   const [calcDistKm, setCalcDistKm] = useState('50');
   const [calcMileage, setCalcMileage] = useState('42');
 
+  // Trip Insights & History (kept deep inside Settings — zero main-screen clutter)
+  const [insightsExpanded, setInsightsExpanded] = useState(false);
+  const [trips, setTrips] = useState<TripRecord[]>(() => loadTrips());
+  const [confirmClearTrips, setConfirmClearTrips] = useState(false);
+
+  // Saved Frequent Places (Office, Friend's Home, Gym — zero clutter on main screen)
+  const [savedPlacesExpanded, setSavedPlacesExpanded] = useState(false);
+  const [savedPlaces, setSavedPlaces] = useState<SavedPlace[]>(() => loadSavedPlaces());
+  const [newPlaceLabel, setNewPlaceLabel] = useState('');
+  const [newPlaceLink, setNewPlaceLink] = useState('');
+  const [newPlaceTag, setNewPlaceTag] = useState<SavedPlaceTag>('Friend');
+  const [newPlaceStatus, setNewPlaceStatus] = useState<{ text: string; isError: boolean } | null>(null);
+  const [resolvingPlaceLink, setResolvingPlaceLink] = useState(false);
+  const [liveTripSnapshot, setLiveTripSnapshot] = useState({
+    startMs: 0,
+    leftFromHome: false,
+    destLabel: '',
+    estimatedSec: 0,
+    totalSec: 0,
+    movingSec: 0,
+    stoppedSec: 0,
+    stopCount: 0,
+    longestStopSec: 0,
+    potholeCount: 0,
+    hardBrakeCount: 0,
+    maxLeanDeg: 0,
+  });
+
   const prevGpsRef = useRef<GeoPt | null>(null);
+  const tripStartMsRef = useRef(0);
+  const tripLeftFromHomeRef = useRef(false);
+  const tripMovingSecRef = useRef(0);
+  const tripStoppedSecRef = useRef(0);
+  const tripStopCountRef = useRef(0);
+  const tripLongestStopSecRef = useRef(0);
+  const tripStopStreakSecRef = useRef(0);
+  const tripStopCountedRef = useRef(false);
+  const tripPotholeCountRef = useRef(0);
+  const tripHardBrakeCountRef = useRef(0);
+  const tripMaxLeanDegRef = useRef(0);
+  const tripEstimatedSecRef = useRef(0);
+  const tripDestLabelRef = useRef('');
+  const lastPotholeMsRef = useRef(0);
+  const lastHardBrakeMsRef = useRef(0);
+  const lastSpeedSampleRef = useRef<{ spd: number; ts: number }>({ spd: 0, ts: 0 });
+  const prevAccelMagRef = useRef(9.81);
+  const hasAccelSampleRef = useRef(false);
+  const tripKmRef = useRef(0);
+  const maxSpeedRef = useRef(0);
+  const riderPosRef = useRef<GeoPt>({ lat: DEFAULT_HOME.lat, lon: DEFAULT_HOME.lon });
+  const homePinRef = useRef<GeoPt>({ lat: DEFAULT_HOME.lat, lon: DEFAULT_HOME.lon });
+  const fuelStopsRef = useRef<FuelStop[]>(fuelStore.stops);
+  const isNavigatingRef = useRef(false);
+  const activeRouteRef = useRef<RoutePlan | null>(null);
+  const syncLiveTripSnapshotRef = useRef<() => void>(() => undefined);
+  const archiveCurrentTripRef = useRef<(arrivedHome: boolean) => void>(() => undefined);
+
+  useEffect(() => {
+    riderPosRef.current = riderPos;
+  }, [riderPos]);
+  useEffect(() => {
+    homePinRef.current = homePin;
+  }, [homePin]);
+  useEffect(() => {
+    fuelStopsRef.current = fuelStore.stops;
+  }, [fuelStore.stops]);
+  useEffect(() => {
+    isNavigatingRef.current = isNavigating;
+  }, [isNavigating]);
+  useEffect(() => {
+    activeRouteRef.current = activeRoute;
+  }, [activeRoute]);
+  useEffect(() => {
+    tripKmRef.current = tripKm;
+  }, [tripKm]);
+  useEffect(() => {
+    maxSpeedRef.current = maxSpeedKmh;
+  }, [maxSpeedKmh]);
 
   // Track real viewport dimensions so chase camera and layout never clip
   useEffect(() => {
@@ -568,6 +745,132 @@ export function RideOsCockpit() {
     };
   }, []);
 
+  const syncLiveTripSnapshot = useCallback(() => {
+    const startMs = tripStartMsRef.current;
+    const totalSec = startMs > 0 ? Math.max(0, Math.floor((Date.now() - startMs) / 1000)) : 0;
+    setLiveTripSnapshot({
+      startMs,
+      leftFromHome: tripLeftFromHomeRef.current,
+      destLabel: tripDestLabelRef.current,
+      estimatedSec: tripEstimatedSecRef.current,
+      totalSec,
+      movingSec: tripMovingSecRef.current,
+      stoppedSec: tripStoppedSecRef.current,
+      stopCount: tripStopCountRef.current,
+      longestStopSec: tripLongestStopSecRef.current,
+      potholeCount: tripPotholeCountRef.current,
+      hardBrakeCount: tripHardBrakeCountRef.current,
+      maxLeanDeg: tripMaxLeanDegRef.current,
+    });
+  }, []);
+
+  const resetTripMetrics = useCallback(() => {
+    tripStartMsRef.current = 0;
+    tripLeftFromHomeRef.current = false;
+    tripMovingSecRef.current = 0;
+    tripStoppedSecRef.current = 0;
+    tripStopCountRef.current = 0;
+    tripLongestStopSecRef.current = 0;
+    tripStopStreakSecRef.current = 0;
+    tripStopCountedRef.current = false;
+    tripPotholeCountRef.current = 0;
+    tripHardBrakeCountRef.current = 0;
+    tripMaxLeanDegRef.current = 0;
+    tripEstimatedSecRef.current = 0;
+    tripDestLabelRef.current = '';
+    tripKmRef.current = 0;
+    maxSpeedRef.current = 0;
+    setTripKm(0);
+    setMaxSpeedKmh(0);
+    setSpeedKmh(0);
+    syncLiveTripSnapshot();
+  }, [syncLiveTripSnapshot]);
+
+  const archiveCurrentTrip = useCallback(
+    (arrivedHome: boolean) => {
+      const start = tripStartMsRef.current;
+      if (start <= 0) {
+        resetTripMetrics();
+        return;
+      }
+      const end = Date.now();
+      const distKm = tripKmRef.current;
+      const totalSec = Math.max(0, Math.floor((end - start) / 1000));
+      if (distKm < 0.1 && totalSec < 60) {
+        resetTripMetrics();
+        return;
+      }
+      const fuelStopCount = fuelStopsRef.current.filter((s) => s.timestampMs >= start && s.timestampMs <= end).length;
+      const movingSec = tripMovingSecRef.current;
+      const avgSpeedKmh = movingSec > 5 ? Math.min(220, Math.round(distKm / (movingSec / 3600))) : 0;
+      const originLabel = tripLeftFromHomeRef.current ? 'Home' : 'Ride';
+      const destLabel = arrivedHome ? 'Home' : tripDestLabelRef.current || 'Local Trip';
+      const title = originLabel === 'Ride' && destLabel === 'Local Trip' ? 'Local Ride' : `${originLabel} -> ${destLabel}`;
+      const record: TripRecord = {
+        id: end,
+        title,
+        leftFromHome: tripLeftFromHomeRef.current,
+        arrivedHome,
+        startMs: start,
+        endMs: end,
+        movingSec,
+        stoppedSec: tripStoppedSecRef.current,
+        stopCount: tripStopCountRef.current,
+        longestStopSec: tripLongestStopSecRef.current,
+        distanceKm: Number(distKm.toFixed(2)),
+        avgSpeedKmh,
+        maxSpeedKmh: maxSpeedRef.current,
+        potholeCount: tripPotholeCountRef.current,
+        hardBrakeCount: tripHardBrakeCountRef.current,
+        maxLeanDeg: tripMaxLeanDegRef.current,
+        fuelStopCount,
+        estimatedSec: tripEstimatedSecRef.current,
+      };
+      setTrips((prev) => {
+        const next = [record, ...prev].sort((a, b) => b.startMs - a.startMs).slice(0, MAX_SAVED_TRIPS);
+        saveTrips(next);
+        return next;
+      });
+      resetTripMetrics();
+    },
+    [resetTripMetrics]
+  );
+
+  useEffect(() => {
+    syncLiveTripSnapshotRef.current = syncLiveTripSnapshot;
+  }, [syncLiveTripSnapshot]);
+  useEffect(() => {
+    archiveCurrentTripRef.current = archiveCurrentTrip;
+  }, [archiveCurrentTrip]);
+
+  // 1-second trip heartbeat (moving vs stopped time, stops >= 10s, longest stop)
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      const active = isNavigatingRef.current || tripKmRef.current > 0.025;
+      if (active && tripStartMsRef.current > 0) {
+        if (speedRef.current >= 3) {
+          tripMovingSecRef.current += 1;
+          tripStopStreakSecRef.current = 0;
+          tripStopCountedRef.current = false;
+        } else {
+          tripStoppedSecRef.current += 1;
+          tripStopStreakSecRef.current += 1;
+          if (tripStopStreakSecRef.current > tripLongestStopSecRef.current) {
+            tripLongestStopSecRef.current = tripStopStreakSecRef.current;
+          }
+          if (!tripStopCountedRef.current && tripStopStreakSecRef.current >= 10) {
+            tripStopCountRef.current += 1;
+            tripStopCountedRef.current = true;
+          }
+        }
+        if (insightsExpanded && drawerOpen) {
+          syncLiveTripSnapshotRef.current();
+        }
+      }
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [insightsExpanded, drawerOpen]);
+
   // Live GPS tracking (when browser permission granted)
   useEffect(() => {
     if (typeof navigator === 'undefined' || !('geolocation' in navigator)) return;
@@ -575,10 +878,16 @@ export function RideOsCockpit() {
       (pos) => {
         const cur = { lat: pos.coords.latitude, lon: pos.coords.longitude };
         const prev = prevGpsRef.current;
+        const spd = pos.coords.speed && pos.coords.speed > 0 ? Math.round(pos.coords.speed * 3.6) : 0;
+        const now = Date.now();
+        let nextDistKm = tripKmRef.current;
+
         if (prev) {
           const moved = haversineMeters(prev.lat, prev.lon, cur.lat, cur.lon);
           if (moved > 3 && moved < 500) {
-            setTripKm((k) => Number((k + moved / 1000).toFixed(2)));
+            nextDistKm = Number((tripKmRef.current + moved / 1000).toFixed(3));
+            tripKmRef.current = nextDistKm;
+            setTripKm(Number(nextDistKm.toFixed(2)));
           }
           if (pos.coords.heading !== null && !Number.isNaN(pos.coords.heading)) {
             setHeading(pos.coords.heading);
@@ -586,14 +895,50 @@ export function RideOsCockpit() {
             setHeading(bearingDeg(prev.lat, prev.lon, cur.lat, cur.lon));
           }
         }
+
+        // Start trip tracking automatically on movement
+        if (tripStartMsRef.current === 0 && (spd >= 5 || nextDistKm > 0.025)) {
+          tripStartMsRef.current = now;
+          const distFromHome = haversineMeters(cur.lat, cur.lon, homePinRef.current.lat, homePinRef.current.lon);
+          tripLeftFromHomeRef.current = distFromHome <= 250;
+        }
+
+        // Real hard-brake detection (GPS speed drop >= 14 km/h in 0.4–2.8s from >= 20 km/h)
+        const prevSample = lastSpeedSampleRef.current;
+        if (prevSample.ts > 0) {
+          const dt = now - prevSample.ts;
+          if (dt >= 400 && dt <= 2800 && prevSample.spd >= 20 && prevSample.spd - spd >= 14 && now - lastHardBrakeMsRef.current > 4000) {
+            tripHardBrakeCountRef.current += 1;
+            lastHardBrakeMsRef.current = now;
+          }
+        }
+        lastSpeedSampleRef.current = { spd, ts: now };
+
         prevGpsRef.current = cur;
         setRiderPos(cur);
-        const spd = pos.coords.speed && pos.coords.speed > 0 ? Math.round(pos.coords.speed * 3.6) : 0;
         speedRef.current = spd;
         setSpeedKmh(spd);
+        if (spd > maxSpeedRef.current) maxSpeedRef.current = spd;
         setMaxSpeedKmh((m) => Math.max(m, spd));
         setGpsAltM(pos.coords.altitude !== null ? Math.round(pos.coords.altitude) : null);
         setGpsAccM(Number.isFinite(pos.coords.accuracy) ? Math.round(pos.coords.accuracy) : null);
+
+        // Auto-archive on real GPS arrival
+        const route = activeRouteRef.current;
+        if (isNavigatingRef.current && route) {
+          const distToDest = haversineMeters(cur.lat, cur.lon, route.destLat, route.destLon);
+          if (distToDest <= 35) {
+            const arrivedHome = haversineMeters(route.destLat, route.destLon, homePinRef.current.lat, homePinRef.current.lon) <= 250;
+            archiveCurrentTripRef.current(arrivedHome);
+            setIsNavigating(false);
+            setActiveRoute(null);
+            setRemMeters(0);
+            setRemMinutes(0);
+            setEtaClock('--:--');
+            setSearchOpen(true);
+            setLastSpoken(`Arrived at ${route.destinationName}`);
+          }
+        }
       },
       () => undefined,
       { enableHighAccuracy: true, maximumAge: 3000, timeout: 10000 }
@@ -610,20 +955,33 @@ export function RideOsCockpit() {
     return () => mq.removeEventListener?.('change', onChange);
   }, []);
 
-  // Real phone gyroscope / compass heading at standstill & low speed
+  // Real phone gyroscope / compass heading + accelerometer pothole detection
   const enableDeviceSensors = useCallback(async () => {
-    if (typeof window === 'undefined' || !('DeviceOrientationEvent' in window)) return;
-    const req = (DeviceOrientationEvent as unknown as { requestPermission?: () => Promise<string> })
-      .requestPermission;
-    if (typeof req === 'function') {
-      try {
-        const res = await req();
-        if (res !== 'granted') return;
-      } catch {
-        return;
+    if (typeof window === 'undefined') return;
+    if ('DeviceOrientationEvent' in window) {
+      const req = (DeviceOrientationEvent as unknown as { requestPermission?: () => Promise<string> })
+        .requestPermission;
+      if (typeof req === 'function') {
+        try {
+          const res = await req();
+          if (res !== 'granted') return;
+        } catch {
+          return;
+        }
+      }
+      setSensorHeadingActive(true);
+    }
+    if ('DeviceMotionEvent' in window) {
+      const reqMotion = (DeviceMotionEvent as unknown as { requestPermission?: () => Promise<string> })
+        .requestPermission;
+      if (typeof reqMotion === 'function') {
+        try {
+          await reqMotion();
+        } catch {
+          // motion optional
+        }
       }
     }
-    setSensorHeadingActive(true);
   }, []);
 
   useEffect(() => {
@@ -647,11 +1005,44 @@ export function RideOsCockpit() {
         }
       }
       if (typeof e.gamma === 'number' && Number.isFinite(e.gamma)) {
-        setSensorLeanDeg(Math.round(Math.max(-60, Math.min(60, e.gamma))));
+        const lean = Math.round(Math.max(-60, Math.min(60, e.gamma)));
+        setSensorLeanDeg(lean);
+        const absLean = Math.abs(lean);
+        if (tripStartMsRef.current > 0 && absLean > tripMaxLeanDegRef.current) {
+          tripMaxLeanDegRef.current = absLean;
+        }
       }
     };
     window.addEventListener('deviceorientation', onOrient, true);
     return () => window.removeEventListener('deviceorientation', onOrient, true);
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('DeviceMotionEvent' in window)) return;
+    const onMotion = (e: DeviceMotionEvent) => {
+      const acc = e.accelerationIncludingGravity;
+      if (!acc || acc.x === null || acc.y === null || acc.z === null) return;
+      const mag = Math.sqrt(acc.x * acc.x + acc.y * acc.y + acc.z * acc.z);
+      if (hasAccelSampleRef.current) {
+        const delta = Math.abs(mag - prevAccelMagRef.current);
+        const now = Date.now();
+        if (
+          tripStartMsRef.current > 0 &&
+          speedRef.current >= 12 &&
+          delta > 11.5 &&
+          mag > 16.5 &&
+          now - lastPotholeMsRef.current > 3000
+        ) {
+          tripPotholeCountRef.current += 1;
+          lastPotholeMsRef.current = now;
+        }
+      } else {
+        hasAccelSampleRef.current = true;
+      }
+      prevAccelMagRef.current = mag;
+    };
+    window.addEventListener('devicemotion', onMotion, true);
+    return () => window.removeEventListener('devicemotion', onMotion, true);
   }, []);
 
   // Clean neutral charcoal dark map (grayscale eliminates muddy inverted greens, zero API key needed)
@@ -742,13 +1133,26 @@ export function RideOsCockpit() {
     }
 
     const tokens = q.toLowerCase().split(/\s+/).filter(Boolean);
+    const savedMatches: PlaceMatch[] = savedPlaces
+      .filter((p) => {
+        const hay = `${p.label} ${p.tag}`.toLowerCase();
+        return tokens.every((t) => hay.includes(t)) || hay.includes(q.toLowerCase());
+      })
+      .map((p) => ({
+        name: p.label,
+        subtitle: `${p.tag} · Saved place`,
+        lat: p.lat,
+        lon: p.lon,
+        source: 'Saved' as const,
+      }));
+
     const offlineMatches = OFFLINE_PUNE_LANDMARKS.filter((item) => {
       const hay = `${item.name} ${item.subtitle}`.toLowerCase();
       return tokens.every((t) => hay.includes(t)) || hay.includes(q.toLowerCase());
     }).slice(0, 4);
 
     if (!extractMapsUrl(q) && !extractInlineCoords(q)) {
-      setSuggestions(offlineMatches);
+      setSuggestions([...savedMatches, ...offlineMatches].slice(0, 6));
     }
 
     const reqId = ++searchReqIdRef.current;
@@ -802,7 +1206,7 @@ export function RideOsCockpit() {
         ]);
         if (reqId !== searchReqIdRef.current) return;
 
-        const combined: PlaceMatch[] = [...offlineMatches];
+        const combined: PlaceMatch[] = [...savedMatches, ...offlineMatches];
 
         if (photonRes.status === 'fulfilled' && photonRes.value.ok) {
           const pData = await photonRes.value.json();
@@ -830,7 +1234,11 @@ export function RideOsCockpit() {
           const dup = deduped.some((d) => haversineMeters(d.lat, d.lon, item.lat, item.lon) < 110);
           if (!dup) deduped.push(item);
         }
-        deduped.sort((a, b) => haversineMeters(riderPos.lat, riderPos.lon, a.lat, a.lon) - haversineMeters(riderPos.lat, riderPos.lon, b.lat, b.lon));
+        deduped.sort((a, b) => {
+          if (a.source === 'Saved' && b.source !== 'Saved') return -1;
+          if (b.source === 'Saved' && a.source !== 'Saved') return 1;
+          return haversineMeters(riderPos.lat, riderPos.lon, a.lat, a.lon) - haversineMeters(riderPos.lat, riderPos.lon, b.lat, b.lon);
+        });
         setSuggestions(deduped.slice(0, 6));
       } catch {
         if (reqId === searchReqIdRef.current && offlineMatches.length === 0) {
@@ -842,7 +1250,87 @@ export function RideOsCockpit() {
     }, extractMapsUrl(q) ? 80 : 250);
 
     return () => window.clearTimeout(timer);
-  }, [searchQuery, homePin.lat, homePin.lon, riderPos.lat, riderPos.lon]);
+  }, [searchQuery, homePin.lat, homePin.lon, riderPos.lat, riderPos.lon, savedPlaces]);
+
+  const addSavedPlace = (label: string, tag: SavedPlaceTag, lat: number, lon: number) => {
+    const cleanLabel = label.trim() || tag;
+    const entry: SavedPlace = { id: Date.now(), label: cleanLabel, tag, lat, lon };
+    setSavedPlaces((prev) => {
+      const filtered = prev.filter(
+        (p) => !(haversineMeters(p.lat, p.lon, lat, lon) < 35 && p.label.toLowerCase() === cleanLabel.toLowerCase())
+      );
+      const next = [entry, ...filtered].slice(0, MAX_SAVED_PLACES);
+      saveSavedPlaces(next);
+      return next;
+    });
+    return cleanLabel;
+  };
+
+  const deleteSavedPlace = (id: number) => {
+    setSavedPlaces((prev) => {
+      const next = prev.filter((p) => p.id !== id);
+      saveSavedPlaces(next);
+      return next;
+    });
+  };
+
+  const handleSavePlaceFromLink = async () => {
+    const raw = newPlaceLink.trim();
+    if (!raw) {
+      setNewPlaceStatus({ text: 'Paste a Google Maps link or coordinates, or tap Save Current GPS.', isError: true });
+      return;
+    }
+    setResolvingPlaceLink(true);
+    setNewPlaceStatus({ text: 'Finding location...', isError: false });
+    try {
+      const inline = extractInlineCoords(raw);
+      if (inline) {
+        const savedName = addSavedPlace(newPlaceLabel || inline.name || newPlaceTag, newPlaceTag, inline.lat, inline.lon);
+        setNewPlaceLabel('');
+        setNewPlaceLink('');
+        setNewPlaceStatus({ text: `Saved "${savedName}".`, isError: false });
+        return;
+      }
+      const mapsUrl = extractMapsUrl(raw);
+      if (!mapsUrl) {
+        setNewPlaceStatus({ text: 'Paste a valid Google Maps link or "lat, lon" coordinates.', isError: true });
+        return;
+      }
+      const res = await fetch(`/api/resolve-maps-link?url=${encodeURIComponent(mapsUrl)}`);
+      if (!res.ok) {
+        setNewPlaceStatus({ text: 'Could not expand that Google Maps link. Check the URL.', isError: true });
+        return;
+      }
+      const data = await res.json();
+      const lat = Number(data.lat);
+      const lon = Number(data.lon);
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+        setNewPlaceStatus({ text: 'No coordinates found in that link.', isError: true });
+        return;
+      }
+      const savedName = addSavedPlace(newPlaceLabel || data.name || newPlaceTag, newPlaceTag, lat, lon);
+      setNewPlaceLabel('');
+      setNewPlaceLink('');
+      setNewPlaceStatus({ text: `Saved "${savedName}".`, isError: false });
+    } catch {
+      setNewPlaceStatus({ text: 'Could not resolve that link. Try again.', isError: true });
+    } finally {
+      setResolvingPlaceLink(false);
+    }
+  };
+
+  const quickBookmarkPlace = (s: PlaceMatch) => {
+    const lower = s.name.toLowerCase();
+    const guessedTag: SavedPlaceTag =
+      lower.includes('office') || lower.includes('tech') || lower.includes('infotech')
+        ? 'Office'
+        : lower.includes('gym') || lower.includes('fitness')
+        ? 'Gym'
+        : lower.includes('home') || lower.includes('villa') || lower.includes('house')
+        ? 'Friend'
+        : 'Other';
+    addSavedPlace(s.name, guessedTag, s.lat, s.lon);
+  };
 
   const saveRecent = (place: PlaceMatch) => {
     const entry: PlaceMatch = { ...place, source: 'Recent' };
@@ -892,6 +1380,13 @@ export function RideOsCockpit() {
       };
       setActiveRoute(plan);
       setIsNavigating(true);
+      if (tripStartMsRef.current === 0) {
+        tripStartMsRef.current = Date.now();
+        tripLeftFromHomeRef.current = haversineMeters(from.lat, from.lon, homePinRef.current.lat, homePinRef.current.lon) <= 250;
+      }
+      tripDestLabelRef.current = destName;
+      tripEstimatedSecRef.current = plan.totalDurationSec;
+      syncLiveTripSnapshot();
       setSearchOpen(false);
       setSearchFocused(false);
       setStepIdx(0);
@@ -924,6 +1419,13 @@ export function RideOsCockpit() {
         isOfflineFallback: true,
       });
       setIsNavigating(true);
+      if (tripStartMsRef.current === 0) {
+        tripStartMsRef.current = Date.now();
+        tripLeftFromHomeRef.current = haversineMeters(from.lat, from.lon, homePinRef.current.lat, homePinRef.current.lon) <= 250;
+      }
+      tripDestLabelRef.current = destName;
+      tripEstimatedSecRef.current = estSec;
+      syncLiveTripSnapshot();
       setSearchOpen(false);
       setSearchFocused(false);
       setStepIdx(0);
@@ -952,6 +1454,7 @@ export function RideOsCockpit() {
   };
 
   const handleEndNav = () => {
+    archiveCurrentTrip(false);
     setIsNavigating(false);
     setActiveRoute(null);
     setRemMeters(0);
@@ -1073,40 +1576,54 @@ export function RideOsCockpit() {
                 transform: 'translate(-50%, -50%)',
               }}
             >
-              {/* Soft forward headlight beam along the road straight ahead */}
+              {/* Soft breathing forward headlight beam along the road straight ahead */}
               <div
+                className="rideos-headlight"
                 style={{
                   position: 'absolute',
                   left: '50%',
-                  bottom: '52%',
-                  width: '120px',
-                  height: '130px',
+                  bottom: '50%',
+                  width: '148px',
+                  height: '165px',
                   transform: 'translateX(-50%)',
                   background:
-                    'radial-gradient(ellipse at 50% 100%, rgba(56,189,248,0.28) 0%, rgba(56,189,248,0.10) 42%, rgba(56,189,248,0) 72%)',
-                  clipPath: 'polygon(50% 100%, 4% 0%, 96% 0%)',
+                    'radial-gradient(ellipse at 50% 100%, rgba(56,189,248,0.34) 0%, rgba(16,185,129,0.12) 40%, rgba(56,189,248,0) 74%)',
+                  clipPath: 'polygon(50% 100%, 2% 0%, 98% 0%)',
                 }}
               />
-              {/* Ground contact shadow + tilted 3D navigation puck */}
-              <div className="relative w-14 h-12 flex items-center justify-center">
+              {/* Expanding live GPS radar beacon ring */}
+              <div
+                className="rideos-beacon-ring absolute left-1/2 top-1/2 -ml-7 -mt-6 w-14 h-12 rounded-full border border-sky-400/60"
+                style={{ transformOrigin: 'center center' }}
+              />
+              {/* Ground contact shadow + tilted 3D machined navigation puck */}
+              <div className="relative w-16 h-14 flex items-center justify-center">
                 <div
                   style={{
                     position: 'absolute',
-                    inset: '8px 6px 2px 6px',
+                    inset: '10px 7px 3px 7px',
                     borderRadius: '9999px',
-                    background: 'rgba(2,6,23,0.6)',
-                    filter: 'blur(6px)',
+                    background: 'rgba(2,6,23,0.72)',
+                    filter: 'blur(7px)',
                   }}
                 />
                 <div
                   style={{
-                    transform: 'perspective(300px) rotateX(40deg)',
-                    filter: 'drop-shadow(0 4px 12px rgba(14,165,233,0.85))',
+                    transform: 'perspective(320px) rotateX(40deg)',
+                    filter: 'drop-shadow(0 6px 16px rgba(14,165,233,0.78))',
                   }}
                 >
-                  <svg width="46" height="46" viewBox="0 0 46 46" fill="none">
-                    <circle cx="23" cy="23" r="19" fill="rgba(14,165,233,0.22)" stroke="rgba(125,211,252,0.7)" strokeWidth="1.6" />
-                    <path d="M23 5L36 36L23 29L10 36L23 5Z" fill="#0EA5E9" stroke="#FFFFFF" strokeWidth="2.4" strokeLinejoin="round" />
+                  <svg width="52" height="52" viewBox="0 0 52 52" fill="none">
+                    <circle cx="26" cy="26" r="22" fill="rgba(14,165,233,0.20)" stroke="rgba(125,211,252,0.75)" strokeWidth="1.4" />
+                    <circle cx="26" cy="26" r="16" fill="rgba(2,6,23,0.32)" stroke="rgba(255,255,255,0.22)" strokeWidth="1" />
+                    <path d="M26 7L40 40L26 32L12 40L26 7Z" fill="url(#rideosArrowGrad)" stroke="#FFFFFF" strokeWidth="2.2" strokeLinejoin="round" />
+                    <path d="M26 11L26 30" stroke="rgba(255,255,255,0.55)" strokeWidth="1.2" strokeLinecap="round" />
+                    <defs>
+                      <linearGradient id="rideosArrowGrad" x1="26" y1="7" x2="26" y2="40" gradientUnits="userSpaceOnUse">
+                        <stop offset="0%" stopColor="#38BDF8" />
+                        <stop offset="100%" stopColor="#0284C7" />
+                      </linearGradient>
+                    </defs>
                   </svg>
                 </div>
               </div>
@@ -1127,13 +1644,19 @@ export function RideOsCockpit() {
         {/* TOP BAR: Full safe width on narrow screens so NOTHING ever clips or collides with icons */}
         {isNavigating && !searchOpen && currentStep ? (
           <div
-            className={`absolute top-3 left-3 z-[600] ${
-              isWideFrame ? 'w-[380px] max-w-[calc(100%-84px)]' : 'right-3'
+            className={`rideos-pop-in absolute top-3 left-3 z-[600] ${
+              isWideFrame ? 'w-[390px] max-w-[calc(100%-84px)]' : 'right-3'
             }`}
           >
-            <div className="rounded-2xl bg-[#0A5A46]/95 backdrop-blur-xl border border-emerald-300/25 shadow-2xl px-4 py-3 flex items-center gap-3">
-              <div className="shrink-0">
-                <ManeuverArrow type={currentStep.maneuver} color="#FFFFFF" size={44} />
+            <div
+              className="relative overflow-hidden rounded-2xl backdrop-blur-2xl border border-emerald-300/30 shadow-[0_20px_50px_rgba(0,0,0,0.65)] px-4 py-3 flex items-center gap-3.5"
+              style={{
+                background: 'linear-gradient(135deg, rgba(10,104,80,0.96) 0%, rgba(6,68,54,0.97) 100%)',
+                boxShadow: '0 20px 50px rgba(0,0,0,0.62), inset 0 1px 0 rgba(167,243,208,0.28)',
+              }}
+            >
+              <div className="shrink-0 w-12 h-12 rounded-xl bg-black/20 flex items-center justify-center">
+                <ManeuverArrow type={currentStep.maneuver} color="#FFFFFF" size={38} />
               </div>
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2 flex-wrap">
@@ -1141,17 +1664,17 @@ export function RideOsCockpit() {
                     {formatDist(distToTurn)}
                   </div>
                   {currentStep.elevationCue === 'UP_FLYOVER' && (
-                    <span className="px-1.5 py-0.5 rounded-md bg-amber-600/90 border border-amber-200/40 text-[10px] font-bold tracking-wide text-amber-50">
+                    <span className="px-2 py-0.5 rounded-md bg-amber-500/90 text-[10px] font-bold tracking-wide text-amber-950">
                       FLYOVER · GO UP
                     </span>
                   )}
                   {currentStep.elevationCue === 'DOWN_UNDERPASS' && (
-                    <span className="px-1.5 py-0.5 rounded-md bg-sky-700/90 border border-sky-200/40 text-[10px] font-bold tracking-wide text-sky-50">
+                    <span className="px-2 py-0.5 rounded-md bg-sky-400/90 text-[10px] font-bold tracking-wide text-slate-950">
                       UNDERPASS · DOWN
                     </span>
                   )}
                   {currentStep.elevationCue === 'STAY_BELOW' && (
-                    <span className="px-1.5 py-0.5 rounded-md bg-slate-700/90 border border-slate-300/30 text-[10px] font-bold tracking-wide text-slate-100">
+                    <span className="px-2 py-0.5 rounded-md bg-slate-200/90 text-[10px] font-bold tracking-wide text-slate-950">
                       BELOW · SERVICE RD
                     </span>
                   )}
@@ -1175,15 +1698,15 @@ export function RideOsCockpit() {
                   window.setTimeout(() => searchInputRef.current?.focus(), 60);
                 }}
                 title="Search new place"
-                className="w-9 h-9 rounded-xl bg-black/20 hover:bg-black/35 flex items-center justify-center text-emerald-100 shrink-0"
+                className="w-10 h-10 rounded-xl bg-black/22 hover:bg-black/38 active:scale-95 flex items-center justify-center text-emerald-50 shrink-0 transition-all duration-150"
               >
                 <Search className="w-4 h-4" />
               </button>
             </div>
             {nextStep && (
-              <div className="inline-flex items-center gap-2 ml-3 px-3 py-1 rounded-b-xl bg-[#063B2E]/95 border border-t-0 border-emerald-300/20 text-xs text-emerald-100 shadow-lg">
+              <div className="inline-flex items-center gap-2 ml-4 px-3 py-1 rounded-b-xl bg-[#063B2E]/96 border border-t-0 border-emerald-300/20 text-xs text-emerald-100 shadow-lg backdrop-blur-xl">
                 <span className="text-emerald-300/80">Then</span>
-                <ManeuverArrow type={nextStep.maneuver} color="#6EE7B7" size={15} />
+                <ManeuverArrow type={nextStep.maneuver} color="#6EE7B7" size={14} />
                 <span className="font-medium truncate max-w-[200px]">{nextStep.instruction}</span>
               </div>
             )}
@@ -1192,10 +1715,10 @@ export function RideOsCockpit() {
           <div
             ref={searchBoxRef}
             className={`absolute top-3 left-3 z-[700] ${
-              isWideFrame ? 'w-[400px] max-w-[calc(100%-84px)]' : 'right-3'
+              isWideFrame ? 'w-[410px] max-w-[calc(100%-84px)]' : 'right-3'
             }`}
           >
-            <div className="flex items-center gap-2.5 h-12 px-3.5 rounded-2xl bg-[#0A101C]/95 backdrop-blur-2xl border border-white/15 shadow-[0_14px_34px_rgba(0,0,0,0.55)] focus-within:border-sky-400/70 transition-colors">
+            <div className="rideos-glass flex items-center gap-2.5 h-12 px-4 rounded-2xl backdrop-blur-2xl border border-white/14 focus-within:border-sky-400/75 transition-all duration-200">
               {searching ? (
                 <Loader2 className="w-4 h-4 text-sky-400 animate-spin shrink-0" />
               ) : (
@@ -1220,7 +1743,7 @@ export function RideOsCockpit() {
                     setSearchError(null);
                     searchInputRef.current?.focus();
                   }}
-                  className="p-1 rounded-lg hover:bg-white/10 text-slate-400 hover:text-white shrink-0"
+                  className="p-1.5 rounded-lg hover:bg-white/10 active:scale-95 text-slate-400 hover:text-white shrink-0 transition-all duration-150"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -1228,7 +1751,7 @@ export function RideOsCockpit() {
                 <button
                   type="button"
                   onClick={() => setSearchOpen(false)}
-                  className="text-xs font-medium text-sky-300 hover:text-white px-1.5 shrink-0"
+                  className="text-xs font-semibold text-sky-300 hover:text-white px-2 py-1 rounded-lg hover:bg-white/10 shrink-0 transition-colors"
                 >
                   Back
                 </button>
@@ -1236,7 +1759,7 @@ export function RideOsCockpit() {
             </div>
 
             {showDropdown && (
-              <div className="mt-2 rounded-2xl bg-[#0A101C]/98 backdrop-blur-2xl border border-white/15 shadow-[0_22px_54px_rgba(0,0,0,0.78)] overflow-hidden max-h-[320px] overflow-y-auto">
+              <div className="rideos-pop-in rideos-glass rideos-scroll mt-2 rounded-2xl backdrop-blur-2xl border border-white/14 overflow-hidden max-h-[340px] overflow-y-auto">
                 {searchError && (
                   <div className="px-3.5 py-2.5 text-xs text-rose-300 border-b border-white/10">
                     {searchError}
@@ -1272,6 +1795,44 @@ export function RideOsCockpit() {
                       </span>
                     </button>
 
+                    {savedPlaces.length > 0 && (
+                      <>
+                        <div className="px-3.5 pt-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                          Saved Places
+                        </div>
+                        {savedPlaces.slice(0, 6).map((p) => {
+                          const km = haversineMeters(riderPos.lat, riderPos.lon, p.lat, p.lon) / 1000;
+                          return (
+                            <button
+                              key={p.id}
+                              type="button"
+                              onClick={() =>
+                                handleSelectPlace({
+                                  name: p.label,
+                                  subtitle: `${p.tag} · Saved place`,
+                                  lat: p.lat,
+                                  lon: p.lon,
+                                  source: 'Saved',
+                                })
+                              }
+                              className="w-full px-3.5 py-2.5 flex items-center gap-3 hover:bg-white/8 text-left border-b border-white/6 transition-colors"
+                            >
+                              <div className="w-8 h-8 rounded-xl bg-sky-500/15 border border-sky-400/20 flex items-center justify-center shrink-0">
+                                <Bookmark className="w-3.5 h-3.5 text-sky-300" />
+                              </div>
+                              <div className="min-w-0 flex-1">
+                                <div className="text-xs font-semibold text-white truncate">{p.label}</div>
+                                <div className="text-[11px] text-slate-400 truncate">{p.tag} · Saved place</div>
+                              </div>
+                              <span className="text-[11px] font-mono text-sky-300 shrink-0 pl-1">
+                                {km.toFixed(1)} km
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </>
+                    )}
+
                     {recents.length > 0 && (
                       <>
                         <div className="px-3.5 pt-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
@@ -1297,29 +1858,54 @@ export function RideOsCockpit() {
                 ) : suggestions.length > 0 ? (
                   suggestions.map((s, idx) => {
                     const km = haversineMeters(riderPos.lat, riderPos.lon, s.lat, s.lon) / 1000;
+                    const isSaved = savedPlaces.some((p) => haversineMeters(p.lat, p.lon, s.lat, s.lon) < 50);
                     return (
-                      <button
+                      <div
                         key={`${s.name}-${idx}`}
-                        type="button"
-                        onClick={() => handleSelectPlace(s)}
-                        className="w-full px-3.5 py-3 flex items-center gap-3 hover:bg-white/8 text-left border-b border-white/6 last:border-b-0 transition-colors"
+                        className="w-full px-3.5 py-2.5 flex items-center gap-2.5 hover:bg-white/8 border-b border-white/6 last:border-b-0 transition-colors"
                       >
-                        <div
-                          className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
-                            s.source === 'Pin' ? 'bg-rose-500/15 text-rose-400' : 'bg-sky-500/15 text-sky-400'
+                        <button
+                          type="button"
+                          onClick={() => handleSelectPlace(s)}
+                          className="flex-1 min-w-0 flex items-center gap-3 text-left"
+                        >
+                          <div
+                            className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
+                              s.source === 'Pin'
+                                ? 'bg-rose-500/15 text-rose-400'
+                                : s.source === 'Saved'
+                                ? 'bg-emerald-500/15 text-emerald-300'
+                                : 'bg-sky-500/15 text-sky-400'
+                            }`}
+                          >
+                            {s.source === 'Saved' ? <Bookmark className="w-4 h-4" /> : <MapPin className="w-4 h-4" />}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="text-xs font-semibold text-white truncate">{s.name}</div>
+                            {s.subtitle && <div className="text-[11px] text-slate-400 truncate mt-0.5">{s.subtitle}</div>}
+                          </div>
+                          <div className="text-right shrink-0 pl-1">
+                            <div className="text-[11px] font-mono text-slate-200">{km.toFixed(1)} km</div>
+                            <div className="text-[10px] text-slate-500">{s.source}</div>
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (!isSaved) quickBookmarkPlace(s);
+                          }}
+                          title={isSaved ? 'Already saved' : 'Save to frequent places'}
+                          aria-label={isSaved ? 'Already saved' : 'Save place'}
+                          className={`w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 transition-colors ${
+                            isSaved
+                              ? 'bg-emerald-600/25 border-emerald-400/40 text-emerald-300'
+                              : 'bg-white/5 hover:bg-emerald-600/20 border-white/10 text-slate-300 hover:text-emerald-300'
                           }`}
                         >
-                          <MapPin className="w-4 h-4" />
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <div className="text-xs font-semibold text-white truncate">{s.name}</div>
-                          {s.subtitle && <div className="text-[11px] text-slate-400 truncate mt-0.5">{s.subtitle}</div>}
-                        </div>
-                        <div className="text-right shrink-0 pl-1">
-                          <div className="text-[11px] font-mono text-slate-200">{km.toFixed(1)} km</div>
-                          <div className="text-[10px] text-slate-500">{s.source}</div>
-                        </div>
-                      </button>
+                          <Bookmark className="w-3.5 h-3.5" fill={isSaved ? 'currentColor' : 'none'} />
+                        </button>
+                      </div>
                     );
                   })
                 ) : !searching && !searchError ? (
@@ -1345,10 +1931,10 @@ export function RideOsCockpit() {
               mapRef.current?.setView([riderPos.lat, riderPos.lon], mode3D ? 17 : 15, { animate: true });
             }}
             title={autoFollow ? 'Following your arrow' : 'Tap to re-center behind arrow'}
-            className={`w-10 h-10 rounded-xl backdrop-blur-xl border flex items-center justify-center shadow-lg transition-colors ${
+            className={`w-11 h-11 rounded-2xl backdrop-blur-2xl border flex items-center justify-center shadow-xl active:scale-95 transition-all duration-150 ${
               autoFollow
-                ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
-                : 'bg-sky-600/90 border-sky-300/60 text-white animate-pulse'
+                ? 'rideos-glass border-emerald-400/45 text-emerald-300 hover:border-emerald-300/70'
+                : 'bg-sky-600/95 border-sky-200/70 text-white shadow-[0_0_24px_rgba(14,165,233,0.45)]'
             }`}
           >
             <Crosshair className="w-4 h-4" />
@@ -1357,17 +1943,17 @@ export function RideOsCockpit() {
             type="button"
             onClick={() => setDrawerOpen(true)}
             title="Settings"
-            className="w-10 h-10 rounded-xl bg-[#0A101C]/92 backdrop-blur-xl border border-white/12 hover:bg-slate-800/90 flex items-center justify-center text-slate-200 shadow-lg transition-colors"
+            className="rideos-glass w-11 h-11 rounded-2xl backdrop-blur-2xl border border-white/14 hover:border-white/28 flex items-center justify-center text-slate-100 active:scale-95 transition-all duration-150"
           >
             <SlidersHorizontal className="w-4 h-4" />
           </button>
-          <div className="flex flex-col rounded-xl bg-[#0A101C]/92 backdrop-blur-xl border border-white/12 shadow-lg overflow-hidden">
+          <div className="rideos-glass flex flex-col rounded-2xl backdrop-blur-2xl border border-white/14 overflow-hidden">
             <button
               type="button"
               onClick={() => mapRef.current?.zoomIn(0.5)}
               title="Zoom in"
               aria-label="Zoom in"
-              className="w-10 h-9 hover:bg-white/10 flex items-center justify-center text-slate-100 border-b border-white/10 transition-colors"
+              className="w-11 h-10 hover:bg-white/10 active:scale-95 flex items-center justify-center text-slate-100 border-b border-white/10 transition-all duration-150"
             >
               <Plus className="w-4 h-4" />
             </button>
@@ -1376,7 +1962,7 @@ export function RideOsCockpit() {
               onClick={() => mapRef.current?.zoomOut(0.5)}
               title="Zoom out"
               aria-label="Zoom out"
-              className="w-10 h-9 hover:bg-white/10 flex items-center justify-center text-slate-100 transition-colors"
+              className="w-11 h-10 hover:bg-white/10 active:scale-95 flex items-center justify-center text-slate-100 transition-all duration-150"
             >
               <Minus className="w-4 h-4" />
             </button>
@@ -1384,13 +1970,13 @@ export function RideOsCockpit() {
         </div>
 
         {/* BOTTOM DOCK: Compact music controls + HUGE readable ETA / distance / arrival card */}
-        <div className="absolute bottom-3 inset-x-3 z-[500] flex flex-col items-start gap-2 pointer-events-none">
-          <div className="pointer-events-auto inline-flex items-center gap-1 rounded-xl bg-[#090F1B]/90 backdrop-blur-xl border border-white/10 px-1.5 py-1 shadow-lg">
+        <div className="rideos-deck-up absolute bottom-3 inset-x-3 z-[500] flex flex-col items-start gap-2 pointer-events-none">
+          <div className="rideos-glass pointer-events-auto inline-flex items-center gap-1 rounded-2xl backdrop-blur-2xl border border-white/12 px-1.5 py-1">
             <button
               type="button"
               onClick={() => setMediaPlaying(true)}
               aria-label="Previous track"
-              className="w-8 h-7 rounded-lg hover:bg-white/10 text-slate-200 inline-flex items-center justify-center transition-colors"
+              className="w-9 h-8 rounded-xl hover:bg-white/10 active:scale-95 text-slate-200 inline-flex items-center justify-center transition-all duration-150"
             >
               <SkipBack className="w-3.5 h-3.5" />
             </button>
@@ -1398,7 +1984,7 @@ export function RideOsCockpit() {
               type="button"
               onClick={() => setMediaPlaying((p) => !p)}
               aria-label={mediaPlaying ? 'Pause' : 'Play'}
-              className="w-9 h-7 rounded-lg bg-white/8 hover:bg-white/15 text-white inline-flex items-center justify-center transition-colors"
+              className="w-10 h-8 rounded-xl bg-white/10 hover:bg-white/18 active:scale-95 text-white inline-flex items-center justify-center transition-all duration-150"
             >
               {mediaPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
             </button>
@@ -1406,36 +1992,39 @@ export function RideOsCockpit() {
               type="button"
               onClick={() => setMediaPlaying(true)}
               aria-label="Next track"
-              className="w-8 h-7 rounded-lg hover:bg-white/10 text-slate-200 inline-flex items-center justify-center transition-colors"
+              className="w-9 h-8 rounded-xl hover:bg-white/10 active:scale-95 text-slate-200 inline-flex items-center justify-center transition-all duration-150"
             >
               <SkipForward className="w-3.5 h-3.5" />
             </button>
           </div>
 
           <div
-            className={`pointer-events-auto rounded-2xl bg-[#090F1B]/96 backdrop-blur-2xl border shadow-[0_18px_46px_rgba(0,0,0,0.75)] overflow-hidden w-full ${
-              isWideFrame ? 'max-w-[580px]' : ''
-            } ${isOverSpeed ? 'border-rose-500/80' : 'border-white/14'}`}
+            className={`rideos-glass pointer-events-auto rounded-2xl backdrop-blur-2xl border overflow-hidden w-full transition-colors duration-200 ${
+              isWideFrame ? 'max-w-[590px]' : ''
+            } ${isOverSpeed ? 'rideos-overspeed border-rose-500/85' : 'border-white/14'}`}
           >
-            {/* Bright emerald route progress bar */}
+            {/* Bright emerald route progress bar with subtle moving sheen */}
             {isNavigating && (
-              <div className="h-1 w-full bg-white/10">
+              <div className="h-1.5 w-full bg-white/10 overflow-hidden">
                 <div
-                  className="h-full bg-emerald-400 transition-all duration-500"
-                  style={{ width: `${progressPct}%` }}
+                  className="rideos-shimmer relative h-full overflow-hidden transition-all duration-500"
+                  style={{
+                    width: `${progressPct}%`,
+                    background: 'linear-gradient(90deg, #10B981 0%, #34D399 100%)',
+                  }}
                 />
               </div>
             )}
 
-            <div className="flex items-center gap-3 px-4 py-3">
+            <div className="flex items-center gap-3.5 px-4 py-3.5">
               {isNavigating ? (
                 /* NAVIGATION MODE: BIG GLANCEABLE ETA + REMAINING DISTANCE + ARRIVAL TIME FIRST */
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-baseline gap-2.5 flex-wrap">
-                    <span className="font-mono text-3xl sm:text-4xl font-extrabold text-emerald-400 tabular-nums leading-none tracking-tight">
+                  <div className="flex items-baseline gap-3 flex-wrap">
+                    <span className="font-display text-3xl sm:text-4xl font-bold text-emerald-400 tabular-nums leading-none tracking-tight">
                       {remMinutes} min
                     </span>
-                    <span className="font-mono text-xl sm:text-2xl font-bold text-white tabular-nums leading-none">
+                    <span className="font-mono text-xl sm:text-2xl font-semibold text-white tabular-nums leading-none">
                       {formatDist(remMeters)}
                     </span>
                   </div>
@@ -1448,18 +2037,42 @@ export function RideOsCockpit() {
                   </div>
                 </div>
               ) : (
-                /* IDLE MODE: Clean Speed + Limit + Trip Odometer */
+                /* IDLE MODE: Sleek Radial Arc Speedometer + Limit + Trip Odometer */
                 <>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <div className="min-w-[38px]">
-                      <div className={`font-mono text-3xl font-bold leading-none tabular-nums ${isOverSpeed ? 'text-rose-400' : 'text-white'}`}>
-                        {speedKmh}
+                  <div className="flex items-center gap-2.5 shrink-0">
+                    <div className="relative w-14 h-14 flex items-center justify-center">
+                      <svg className="absolute inset-0 -rotate-90" width="56" height="56" viewBox="0 0 56 56">
+                        <circle
+                          cx="28"
+                          cy="28"
+                          r="23"
+                          fill="none"
+                          stroke="rgba(255,255,255,0.10)"
+                          strokeWidth="3.5"
+                        />
+                        <circle
+                          cx="28"
+                          cy="28"
+                          r="23"
+                          fill="none"
+                          stroke={isOverSpeed ? '#F43F5E' : speedKmh >= 45 ? '#10B981' : '#38BDF8'}
+                          strokeWidth="3.5"
+                          strokeLinecap="round"
+                          strokeDasharray={144.5}
+                          strokeDashoffset={144.5 - Math.min(1, speedKmh / 120) * 144.5}
+                          style={{ transition: 'stroke-dashoffset 280ms ease-out, stroke 220ms ease-out' }}
+                        />
+                      </svg>
+                      <div className="text-center leading-none">
+                        <div className={`font-display text-xl font-bold tabular-nums ${isOverSpeed ? 'text-rose-400' : 'text-white'}`}>
+                          {speedKmh}
+                        </div>
+                        <div className="text-[8.5px] tracking-[0.12em] uppercase text-slate-400 mt-0.5">km/h</div>
                       </div>
-                      <div className="text-[10px] tracking-[0.12em] uppercase text-slate-400 mt-0.5">km/h</div>
                     </div>
                     {speedLimit > 0 && (
                       <div
-                        className={`w-9 h-9 rounded-full border-[3px] flex items-center justify-center font-mono font-bold text-xs tabular-nums ${
+                        className={`w-9 h-9 rounded-full border-[3px] flex items-center justify-center font-mono font-bold text-xs tabular-nums transition-colors ${
                           isOverSpeed ? 'bg-rose-600 border-rose-100 text-white' : 'bg-white border-rose-600 text-slate-950'
                         }`}
                       >
@@ -1467,12 +2080,12 @@ export function RideOsCockpit() {
                       </div>
                     )}
                   </div>
-                  <div className="h-9 w-px bg-white/12 shrink-0" />
+                  <div className="h-10 w-px bg-white/12 shrink-0" />
                   <div className="min-w-0 flex-1">
-                    <div className="font-mono text-2xl font-bold text-white tabular-nums leading-none">
+                    <div className="font-display text-2xl font-bold text-white tabular-nums leading-none">
                       {tripKm.toFixed(1)} km
                     </div>
-                    <div className="text-xs text-slate-400 truncate mt-1">Max {maxSpeedKmh} km/h</div>
+                    <div className="text-xs text-slate-400 truncate mt-1 tabular-nums">Max {maxSpeedKmh} km/h</div>
                   </div>
                 </>
               )}
@@ -1483,10 +2096,10 @@ export function RideOsCockpit() {
                   type="button"
                   onClick={() => toggleVoiceMute()}
                   title={voiceMuted ? 'Unmute voice guidance' : 'Mute voice immediately'}
-                  className={`w-10 h-10 rounded-xl border inline-flex items-center justify-center transition-colors ${
+                  className={`w-11 h-11 rounded-xl border inline-flex items-center justify-center active:scale-95 transition-all duration-150 ${
                     voiceMuted
-                      ? 'bg-rose-950/75 border-rose-500/45 text-rose-300 hover:bg-rose-900/75'
-                      : 'bg-emerald-950/65 border-emerald-400/35 text-emerald-300 hover:bg-emerald-900/65'
+                      ? 'bg-rose-950/80 border-rose-500/45 text-rose-300 hover:bg-rose-900/80'
+                      : 'bg-emerald-950/70 border-emerald-400/35 text-emerald-300 hover:bg-emerald-900/70'
                   }`}
                 >
                   {voiceMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
@@ -1496,7 +2109,7 @@ export function RideOsCockpit() {
                   onClick={() => speak(lastSpoken, true)}
                   disabled={voiceMuted}
                   title="Repeat last direction"
-                  className="h-10 px-2.5 rounded-xl bg-white/8 hover:bg-white/15 disabled:opacity-35 border border-white/10 text-[11px] font-bold tracking-wider text-slate-200"
+                  className="h-11 px-3 rounded-xl bg-white/8 hover:bg-white/15 active:scale-95 disabled:opacity-35 border border-white/10 text-[11px] font-bold tracking-wider text-slate-200 transition-all duration-150"
                 >
                   RPT
                 </button>
@@ -1504,7 +2117,7 @@ export function RideOsCockpit() {
                   <button
                     type="button"
                     onClick={handleEndNav}
-                    className="h-10 px-3.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold"
+                    className="h-11 px-4 rounded-xl bg-rose-600 hover:bg-rose-500 active:scale-95 text-white text-xs font-bold shadow-lg shadow-rose-950/50 transition-all duration-150"
                   >
                     End
                   </button>
@@ -1516,8 +2129,14 @@ export function RideOsCockpit() {
 
         {/* Settings Drawer (Clean, production-only — zero test/demo buttons) */}
         {drawerOpen && (
-          <div className="absolute inset-0 z-[800] bg-black/60 backdrop-blur-sm flex justify-end">
-            <div className="w-full max-w-[340px] h-full bg-[#090E18] border-l border-white/10 p-5 overflow-y-auto space-y-5 text-white shadow-2xl">
+          <div
+            onClick={() => setDrawerOpen(false)}
+            className="rideos-backdrop-in absolute inset-0 z-[800] bg-black/60 backdrop-blur-sm flex justify-end"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="rideos-drawer-in rideos-scroll w-full max-w-[356px] h-full bg-[#090E18]/98 backdrop-blur-2xl border-l border-white/12 p-5 overflow-y-auto space-y-5 text-white shadow-[0_0_60px_rgba(0,0,0,0.85)]"
+            >
               <div className="flex items-center justify-between pb-3 border-b border-white/10">
                 <h2 className="font-display font-bold text-lg tracking-tight">Settings</h2>
                 <button
@@ -1570,6 +2189,137 @@ export function RideOsCockpit() {
                   <Navigation className="w-3.5 h-3.5 text-emerald-400" />
                   Set Current GPS as Home
                 </button>
+
+                {/* Collapsible Saved Frequent Places (Office, Friend's Home, Gym — zero clutter on main screen) */}
+                <div className="pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSavedPlacesExpanded((v) => !v);
+                      setNewPlaceStatus(null);
+                    }}
+                    className="w-full py-2.5 px-3 rounded-xl bg-white/6 hover:bg-white/10 border border-white/10 flex items-center justify-between text-xs font-semibold text-white transition-colors"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <Bookmark className="w-4 h-4 text-sky-300" />
+                      Saved Places
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-mono text-slate-400">
+                      {savedPlaces.length > 0 ? `${savedPlaces.length} saved` : 'Add'}
+                      {savedPlacesExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                    </span>
+                  </button>
+
+                  {savedPlacesExpanded && (
+                    <div className="mt-2.5 space-y-2.5">
+                      <div className="rounded-xl bg-white/5 border border-white/10 p-3 space-y-2">
+                        <input
+                          type="text"
+                          value={newPlaceLabel}
+                          onChange={(e) => setNewPlaceLabel(e.target.value)}
+                          placeholder="Name (e.g. Office, Rahul's Home)"
+                          className="w-full h-9 px-2.5 rounded-lg bg-black/35 border border-white/10 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-sky-400/60"
+                        />
+                        <input
+                          type="text"
+                          value={newPlaceLink}
+                          onChange={(e) => setNewPlaceLink(e.target.value)}
+                          placeholder="Paste Google Maps link or lat, lon"
+                          className="w-full h-9 px-2.5 rounded-lg bg-black/35 border border-white/10 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-sky-400/60"
+                        />
+                        <div className="grid grid-cols-4 gap-1 p-1 rounded-lg bg-black/25 border border-white/8">
+                          {(['Office', 'Friend', 'Gym', 'Other'] as SavedPlaceTag[]).map((tag) => (
+                            <button
+                              key={tag}
+                              type="button"
+                              onClick={() => setNewPlaceTag(tag)}
+                              className={`py-1.5 rounded-md text-[11px] font-semibold transition-colors ${
+                                newPlaceTag === tag ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'
+                              }`}
+                            >
+                              {tag}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={handleSavePlaceFromLink}
+                            disabled={resolvingPlaceLink}
+                            className="py-2 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-xs font-semibold text-white transition-colors"
+                          >
+                            {resolvingPlaceLink ? 'Saving...' : 'Save from Link'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const name = addSavedPlace(newPlaceLabel, newPlaceTag, riderPos.lat, riderPos.lon);
+                              setNewPlaceLabel('');
+                              setNewPlaceLink('');
+                              setNewPlaceStatus({ text: `Saved "${name}" at current GPS.`, isError: false });
+                            }}
+                            className="py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white transition-colors"
+                          >
+                            Save Current GPS
+                          </button>
+                        </div>
+                        {newPlaceStatus && (
+                          <div className={`text-[11px] ${newPlaceStatus.isError ? 'text-rose-300' : 'text-emerald-300'}`}>
+                            {newPlaceStatus.text}
+                          </div>
+                        )}
+                      </div>
+
+                      {savedPlaces.length === 0 ? (
+                        <div className="rounded-xl bg-white/4 border border-white/8 px-3 py-2.5 text-[11px] text-slate-400">
+                          No saved places yet. Add your office, friend&apos;s home, or regular stops for one-tap routing.
+                        </div>
+                      ) : (
+                        <div className="max-h-48 overflow-y-auto space-y-1.5 pr-0.5">
+                          {savedPlaces.map((p) => {
+                            const km = haversineMeters(riderPos.lat, riderPos.lon, p.lat, p.lon) / 1000;
+                            return (
+                              <div
+                                key={p.id}
+                                className="rounded-lg bg-white/5 border border-white/8 px-2.5 py-2 flex items-center justify-between gap-2"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <div className="text-xs font-semibold text-white truncate">{p.label}</div>
+                                  <div className="text-[10px] text-slate-400 font-mono">
+                                    {p.tag} · {km.toFixed(1)} km
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleSelectPlace({
+                                      name: p.label,
+                                      subtitle: `${p.tag} · Saved place`,
+                                      lat: p.lat,
+                                      lon: p.lon,
+                                      source: 'Saved',
+                                    })
+                                  }
+                                  className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-[11px] font-semibold text-white shrink-0"
+                                >
+                                  Go
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => deleteSavedPlace(p.id)}
+                                  aria-label="Delete saved place"
+                                  className="p-1.5 rounded-lg hover:bg-rose-950/60 text-slate-400 hover:text-rose-300 shrink-0"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
 
               {/* Map & Display — instant one-tap segmented controls (no confusing cycling) */}
@@ -1978,19 +2728,223 @@ export function RideOsCockpit() {
                 )}
               </div>
 
-              {/* Trip Reset */}
+              {/* Collapsible Trip Insights & History (deep inside Settings — zero main-screen clutter) */}
               <div className="pt-3 border-t border-white/10">
                 <button
                   type="button"
                   onClick={() => {
-                    setTripKm(0);
-                    setMaxSpeedKmh(0);
-                    setSpeedKmh(0);
+                    const next = !insightsExpanded;
+                    setInsightsExpanded(next);
+                    setConfirmClearTrips(false);
+                    if (next) syncLiveTripSnapshot();
                   }}
+                  className="w-full py-2.5 px-3 rounded-xl bg-white/6 hover:bg-white/10 border border-white/10 flex items-center justify-between text-xs font-semibold text-white transition-colors"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Activity className="w-4 h-4 text-emerald-400" />
+                    Trip Insights &amp; History
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-mono text-slate-400">
+                    {trips.length > 0 ? `${trips.length} trips` : 'Open'}
+                    {insightsExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                  </span>
+                </button>
+
+                {insightsExpanded && (
+                  <div className="mt-3 space-y-3">
+                    {/* Current Trip Card */}
+                    <div className="rounded-xl bg-white/5 border border-emerald-400/20 p-3 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
+                          Current Trip
+                        </span>
+                        {liveTripSnapshot.startMs > 0 && (
+                          <span className="text-[10px] font-mono text-slate-300 truncate">
+                            {liveTripSnapshot.leftFromHome ? 'Left Home' : 'Started'} · {formatTripClock(liveTripSnapshot.startMs)}
+                          </span>
+                        )}
+                      </div>
+
+                      {liveTripSnapshot.startMs > 0 ? (
+                        <>
+                          {liveTripSnapshot.destLabel && (
+                            <div className="text-xs font-semibold text-white truncate">
+                              To {liveTripSnapshot.destLabel}
+                            </div>
+                          )}
+                          <div className="grid grid-cols-2 gap-1.5 text-xs">
+                            <div className="rounded-lg bg-black/25 border border-white/8 p-2">
+                              <div className="text-[10px] text-slate-400">Total / Est.</div>
+                              <div className="font-mono font-bold text-white mt-0.5">
+                                {formatDurationCompact(liveTripSnapshot.totalSec)}
+                                {liveTripSnapshot.estimatedSec > 0 && (
+                                  <span className="text-[10px] font-normal text-slate-400 ml-1">
+                                    / {formatDurationCompact(liveTripSnapshot.estimatedSec)}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                            <div className="rounded-lg bg-black/25 border border-white/8 p-2">
+                              <div className="text-[10px] text-slate-400">Moving</div>
+                              <div className="font-mono font-bold text-emerald-300 mt-0.5">
+                                {formatDurationCompact(liveTripSnapshot.movingSec)}
+                              </div>
+                            </div>
+                            <div className="rounded-lg bg-black/25 border border-white/8 p-2">
+                              <div className="text-[10px] text-slate-400">Stopped · Stops</div>
+                              <div className="font-mono font-bold text-white mt-0.5">
+                                {formatDurationCompact(liveTripSnapshot.stoppedSec)} · {liveTripSnapshot.stopCount}
+                              </div>
+                            </div>
+                            <div className="rounded-lg bg-black/25 border border-white/8 p-2">
+                              <div className="text-[10px] text-slate-400">Longest Stop</div>
+                              <div className="font-mono font-bold text-white mt-0.5">
+                                {formatDurationCompact(liveTripSnapshot.longestStopSec)}
+                              </div>
+                            </div>
+                            <div className="rounded-lg bg-black/25 border border-white/8 p-2">
+                              <div className="text-[10px] text-slate-400">Potholes · Brakes</div>
+                              <div className="font-mono font-bold text-amber-300 mt-0.5">
+                                {liveTripSnapshot.potholeCount} · {liveTripSnapshot.hardBrakeCount}
+                              </div>
+                            </div>
+                            <div className="rounded-lg bg-black/25 border border-white/8 p-2">
+                              <div className="text-[10px] text-slate-400">Max Lean · Fuel</div>
+                              <div className="font-mono font-bold text-sky-300 mt-0.5">
+                                {liveTripSnapshot.maxLeanDeg}° ·{' '}
+                                {fuelStore.stops.filter((s) => s.timestampMs >= liveTripSnapshot.startMs).length}
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex items-center justify-between text-[11px] font-mono text-slate-300 pt-0.5">
+                            <span>{tripKm.toFixed(2)} km</span>
+                            <span>
+                              Avg{' '}
+                              {liveTripSnapshot.movingSec > 5
+                                ? Math.min(220, Math.round(tripKm / (liveTripSnapshot.movingSec / 3600)))
+                                : 0}{' '}
+                              · Max {maxSpeedKmh} km/h
+                            </span>
+                          </div>
+                        </>
+                      ) : (
+                        <div className="text-[11px] text-slate-400 leading-relaxed">
+                          Waiting to ride. Leave Home or start a route to automatically track actual time, stops, potholes, hard brakes, and lean angle.
+                        </div>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => archiveCurrentTrip(false)}
+                        className="w-full py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white transition-colors"
+                      >
+                        Save &amp; Start New Trip
+                      </button>
+                    </div>
+
+                    {/* Previous Trips List */}
+                    <div className="space-y-1.5">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                        Previous Trips
+                      </div>
+                      {trips.length === 0 ? (
+                        <div className="rounded-xl bg-white/4 border border-white/8 px-3 py-2.5 text-[11px] text-slate-400">
+                          No saved trips yet. Completed rides appear here automatically.
+                        </div>
+                      ) : (
+                        <div className="max-h-64 overflow-y-auto space-y-2 pr-0.5">
+                          {trips.map((t) => {
+                            const actualSec = Math.max(0, Math.floor((t.endMs - t.startMs) / 1000));
+                            return (
+                              <div
+                                key={t.id}
+                                className="rounded-xl bg-white/5 border border-white/8 p-2.5 space-y-1.5"
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="min-w-0">
+                                    <div className="text-xs font-semibold text-white truncate">{t.title}</div>
+                                    <div className="text-[10px] text-slate-400 truncate mt-0.5">
+                                      {formatTripDate(t.startMs)} · {formatTripClock(t.startMs)} → {formatTripClock(t.endMs)}
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setTrips((prev) => {
+                                        const next = prev.filter((item) => item.id !== t.id);
+                                        saveTrips(next);
+                                        return next;
+                                      });
+                                      setConfirmClearTrips(false);
+                                    }}
+                                    aria-label="Delete trip"
+                                    className="p-1 rounded-lg hover:bg-rose-950/60 text-slate-400 hover:text-rose-300 shrink-0"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+
+                                {(t.leftFromHome || t.arrivedHome) && (
+                                  <div className="text-[10px] font-medium text-emerald-300">
+                                    {[t.leftFromHome ? 'Left Home' : '', t.arrivedHome ? 'Arrived Home' : '']
+                                      .filter(Boolean)
+                                      .join(' · ')}
+                                  </div>
+                                )}
+
+                                <div className="text-[10.5px] font-mono text-slate-200 space-y-0.5">
+                                  <div>
+                                    Actual {formatDurationCompact(actualSec)}
+                                    {t.estimatedSec > 0 ? ` (est ${formatDurationCompact(t.estimatedSec)})` : ''}
+                                  </div>
+                                  <div className="text-slate-300">
+                                    Move {formatDurationCompact(t.movingSec)} · Stop {formatDurationCompact(t.stoppedSec)} · {t.stopCount} stops
+                                    {t.longestStopSec > 0 ? ` (max ${formatDurationCompact(t.longestStopSec)})` : ''}
+                                  </div>
+                                  <div className="text-slate-300">
+                                    {t.distanceKm.toFixed(2)} km · Avg {t.avgSpeedKmh} / Max {t.maxSpeedKmh} km/h
+                                  </div>
+                                  <div className="text-slate-400">
+                                    Potholes {t.potholeCount} · Brakes {t.hardBrakeCount} · Lean {t.maxLeanDeg}° · Fuel {t.fuelStopCount}
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {trips.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!confirmClearTrips) {
+                              setConfirmClearTrips(true);
+                            } else {
+                              setTrips([]);
+                              saveTrips([]);
+                              setConfirmClearTrips(false);
+                            }
+                          }}
+                          className="w-full py-2 rounded-lg bg-white/6 hover:bg-rose-950/60 border border-white/10 text-[11px] font-semibold text-rose-300 transition-colors"
+                        >
+                          {confirmClearTrips ? 'Tap again to clear all trips' : 'Clear Trip History'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Trip Reset */}
+              <div className="pt-3 border-t border-white/10">
+                <button
+                  type="button"
+                  onClick={() => archiveCurrentTrip(false)}
                   className="w-full py-2.5 rounded-xl bg-white/8 hover:bg-white/14 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
                 >
                   <RotateCcw className="w-4 h-4" />
-                  Reset Trip Counter
+                  Save &amp; Reset Trip Counter
                 </button>
               </div>
 

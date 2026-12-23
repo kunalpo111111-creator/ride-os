@@ -76,6 +76,15 @@ class RideService : Service(), LocationListener, SensorEventListener {
         @Volatile var altitudeM: Int = 0
         @Volatile var tripDistanceMeters: Double = 0.0
         @Volatile var rideStartMs: Long = 0L
+        @Volatile var tripLeftFromHome: Boolean = false
+        @Volatile var tripMovingSec: Long = 0L
+        @Volatile var tripStoppedSec: Long = 0L
+        @Volatile var tripStopCount: Int = 0
+        @Volatile var tripLongestStopSec: Long = 0L
+        @Volatile var tripPotholeCount: Int = 0
+        @Volatile var tripHardBrakeCount: Int = 0
+        @Volatile var tripEstimatedSec: Long = 0L
+        @Volatile var tripDestLabel: String = ""
 
         @Volatile var isNavigating: Boolean = false
         @Volatile var isDemoRide: Boolean = false
@@ -102,6 +111,14 @@ class RideService : Service(), LocationListener, SensorEventListener {
     private var lastSpeedAlertMs: Long = 0L
     private var lastOffRouteMs: Long = 0L
     private var lastSensorUiMs: Long = 0L
+    private var lastPotholeMs: Long = 0L
+    private var lastHardBrakeMs: Long = 0L
+    private var lastSpeedSampleKmh: Int = 0
+    private var lastSpeedSampleMs: Long = 0L
+    private var currentStopStreakSec: Long = 0L
+    private var currentStopCounted: Boolean = false
+    private var prevAccelMag: Float = 9.81f
+    private var hasAccelSample: Boolean = false
     private val rotMatrix = FloatArray(9)
     private val remappedRotMatrix = FloatArray(9)
     private val orientationAngles = FloatArray(3)
@@ -110,6 +127,30 @@ class RideService : Service(), LocationListener, SensorEventListener {
     private var demoPointCursor: Int = 0
     private var demoRoute: RoutePlan? = null
     private val clockFmt = SimpleDateFormat("h:mm a", Locale.US)
+
+    private val tripTickerRunnable = object : Runnable {
+        override fun run() {
+            val active = (isNavigating || tripDistanceMeters > 25.0) && !isDemoRide
+            if (active && rideStartMs > 0L) {
+                if (speedKmh >= 3) {
+                    tripMovingSec++
+                    currentStopStreakSec = 0L
+                    currentStopCounted = false
+                } else {
+                    tripStoppedSec++
+                    currentStopStreakSec++
+                    if (currentStopStreakSec > tripLongestStopSec) {
+                        tripLongestStopSec = currentStopStreakSec
+                    }
+                    if (!currentStopCounted && currentStopStreakSec >= 10L) {
+                        tripStopCount++
+                        currentStopCounted = true
+                    }
+                }
+            }
+            mainHandler.postDelayed(this, 1000L)
+        }
+    }
 
     private val crashTickRunnable = object : Runnable {
         override fun run() {
@@ -201,6 +242,7 @@ class RideService : Service(), LocationListener, SensorEventListener {
         startForegroundSafe("RideOS ready")
         startGps()
         registerCrashSensor()
+        mainHandler.postDelayed(tripTickerRunnable, 1000L)
 
         // Preload cached Home route on boot so offline maps work immediately
         if (activeRoute == null) {
@@ -271,6 +313,7 @@ class RideService : Service(), LocationListener, SensorEventListener {
             "START_DEMO" -> startDemoRide()
             "STOP_DEMO" -> stopDemo("Demo ride stopped")
             "STOP_NAV" -> {
+                archiveCurrentTrip(arrivedHome = false)
                 isNavigating = false
                 isDemoRide = false
                 mainHandler.removeCallbacks(demoRunnable)
@@ -286,17 +329,16 @@ class RideService : Service(), LocationListener, SensorEventListener {
             }
             "TEST_CRASH" -> triggerCrashGuard()
             "RESET_TRIP" -> {
-                tripDistanceMeters = 0.0
-                maxSpeedKmh = 0
-                maxLeanAngleDeg = 0f
-                rideStartMs = System.currentTimeMillis()
-                updateStatus("Trip stats reset")
+                archiveCurrentTrip(arrivedHome = false)
+                resetTripMetrics()
+                updateStatus("Trip saved & reset")
             }
         }
         return START_STICKY
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(tripTickerRunnable)
         mainHandler.removeCallbacks(demoRunnable)
         mainHandler.removeCallbacks(crashTickRunnable)
         try { locManager?.removeUpdates(this) } catch (_: Exception) {}
@@ -409,10 +451,21 @@ class RideService : Service(), LocationListener, SensorEventListener {
                 val y = event.values[1]
                 val z = event.values[2]
                 val mag = sqrt(x * x + y * y + z * z)
+                val delta = if (hasAccelSample) kotlin.math.abs(mag - prevAccelMag) else 0f
+                prevAccelMag = mag
+                hasAccelSample = true
                 // High-G impact threshold (~3.4g) or sharp impact + rapid roll
                 val confirmedImpact = mag > 33.5f || (mag > 26.0f && gyroRateDegSec > 180f)
                 if (prefs.crashGuard && !crashAlertActive && confirmedImpact && speedKmh >= 15) {
                     triggerCrashGuard()
+                } else if (!crashAlertActive && speedKmh >= 12 && delta > 11.5f && mag > 16.5f) {
+                    // Real pothole / sharp road jolt detection with 3-second cooldown
+                    val now = System.currentTimeMillis()
+                    if (now - lastPotholeMs > 3000L) {
+                        lastPotholeMs = now
+                        tripPotholeCount++
+                        notifyUi()
+                    }
                 }
             }
             Sensor.TYPE_GYROSCOPE -> {
@@ -541,7 +594,13 @@ class RideService : Service(), LocationListener, SensorEventListener {
         currentStepIndex = 0
         lastVoiceKey = ""
         isNavigating = true
-        if (rideStartMs == 0L) rideStartMs = System.currentTimeMillis()
+        if (rideStartMs == 0L) {
+            rideStartMs = System.currentTimeMillis()
+            val distFromHome = GeoMath.distanceMeters(currentLat, currentLon, prefs.homeLat, prefs.homeLon)
+            tripLeftFromHome = distFromHome <= 250.0
+        }
+        tripDestLabel = route.destinationName
+        tripEstimatedSec = route.totalDurationSec.toLong()
         remainingTripMeters = route.totalDistanceMeters
         totalRouteMeters = route.totalDistanceMeters.coerceAtLeast(1)
         remainingMinutes = (route.totalDurationSec / 60.0).roundToInt().coerceAtLeast(1)
@@ -636,6 +695,21 @@ class RideService : Service(), LocationListener, SensorEventListener {
         hasGpsFix = true
         gpsAccuracyM = if (loc.hasAccuracy()) loc.accuracy.roundToInt() else 0
         speedKmh = if (loc.hasSpeed()) (loc.speed * 3.6f).roundToInt().coerceAtLeast(0) else 0
+        val nowMs = System.currentTimeMillis()
+        if (lastSpeedSampleMs > 0L) {
+            val dtMs = nowMs - lastSpeedSampleMs
+            val drop = lastSpeedSampleKmh - speedKmh
+            if (dtMs in 400L..2800L && drop >= 14 && lastSpeedSampleKmh >= 20 && nowMs - lastHardBrakeMs > 4000L) {
+                lastHardBrakeMs = nowMs
+                tripHardBrakeCount++
+            }
+        }
+        lastSpeedSampleKmh = speedKmh
+        lastSpeedSampleMs = nowMs
+        if (rideStartMs == 0L && (speedKmh >= 5 || tripDistanceMeters > 25.0)) {
+            rideStartMs = nowMs
+            tripLeftFromHome = GeoMath.distanceMeters(currentLat, currentLon, prefs.homeLat, prefs.homeLon) <= 250.0
+        }
         if (speedKmh > maxSpeedKmh) maxSpeedKmh = speedKmh
         if (loc.hasBearing() && loc.speed > 1.5f) {
             bearingDeg = loc.bearing
@@ -660,8 +734,10 @@ class RideService : Service(), LocationListener, SensorEventListener {
         etaClock = clockFmt.format(Date(System.currentTimeMillis() + estSec * 1000L))
 
         if (distToDest <= 35) {
+            val arrivedHome = GeoMath.distanceMeters(route.destLat, route.destLon, prefs.homeLat, prefs.homeLon) <= 250.0
             val arrive = RouteStep(ManeuverType.ARRIVE, "Arrive", route.destinationName, 0, 0, route.destLat, route.destLon)
             speakAndSync("You have arrived at ${route.destinationName}. Ride safe!", arrive, 0, true)
+            archiveCurrentTrip(arrivedHome = arrivedHome)
             isNavigating = false
             releaseWakeLock()
             updateStatus("Arrived at ${route.destinationName}")
@@ -760,6 +836,68 @@ class RideService : Service(), LocationListener, SensorEventListener {
             )
         )
         notifyUi()
+    }
+
+    private fun archiveCurrentTrip(arrivedHome: Boolean) {
+        val start = rideStartMs
+        if (start <= 0L) return
+        val end = System.currentTimeMillis()
+        val distKm = tripDistanceMeters / 1000.0
+        val totalSec = ((end - start) / 1000L).coerceAtLeast(0L)
+        if (distKm < 0.1 && totalSec < 60L) return
+
+        val fuelCount = FuelLogStore.loadStops(this).count { it.timestampMs in start..end }
+        val avgSpd = if (tripMovingSec > 5L) ((distKm / (tripMovingSec / 3600.0))).roundToInt() else 0
+        val originLabel = if (tripLeftFromHome) "Home" else "Ride"
+        val destLabel = when {
+            arrivedHome -> "Home"
+            tripDestLabel.isNotBlank() -> tripDestLabel
+            else -> "Local Trip"
+        }
+        val title = if (originLabel == "Ride" && destLabel == "Local Trip") "Local Ride" else "$originLabel -> $destLabel"
+
+        TripLogStore.addTrip(
+            this,
+            TripRecord(
+                id = end,
+                title = title,
+                leftFromHome = tripLeftFromHome,
+                arrivedHome = arrivedHome,
+                startMs = start,
+                endMs = end,
+                movingSec = tripMovingSec,
+                stoppedSec = tripStoppedSec,
+                stopCount = tripStopCount,
+                longestStopSec = tripLongestStopSec,
+                distanceKm = Math.round(distKm * 100.0) / 100.0,
+                avgSpeedKmh = avgSpd.coerceIn(0, 220),
+                maxSpeedKmh = maxSpeedKmh,
+                potholeCount = tripPotholeCount,
+                hardBrakeCount = tripHardBrakeCount,
+                maxLeanDeg = maxLeanAngleDeg.roundToInt(),
+                fuelStopCount = fuelCount,
+                estimatedSec = tripEstimatedSec
+            )
+        )
+        resetTripMetrics()
+    }
+
+    private fun resetTripMetrics() {
+        tripDistanceMeters = 0.0
+        maxSpeedKmh = 0
+        maxLeanAngleDeg = 0f
+        rideStartMs = 0L
+        tripLeftFromHome = false
+        tripMovingSec = 0L
+        tripStoppedSec = 0L
+        tripStopCount = 0
+        tripLongestStopSec = 0L
+        tripPotholeCount = 0
+        tripHardBrakeCount = 0
+        tripEstimatedSec = 0L
+        tripDestLabel = ""
+        currentStopStreakSec = 0L
+        currentStopCounted = false
     }
 
     @Deprecated("Deprecated in Java")

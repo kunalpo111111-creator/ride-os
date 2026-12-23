@@ -133,6 +133,9 @@ class RideActivity : AppCompatActivity() {
     private var lastFollowLon: Double = Double.NaN
     private var lastMapOrientationDeg: Float = Float.NaN
     private var fuelSectionExpanded: Boolean = false
+    private var insightsSectionExpanded: Boolean = false
+    private var savedPlacesExpanded: Boolean = false
+    private var renderInsightsLive: (() -> Unit)? = null
     private var safeTopPx: Int = 0
     private var safeBottomPx: Int = 0
     private var safeLeftPx: Int = 0
@@ -264,9 +267,9 @@ class RideActivity : AppCompatActivity() {
         val mainBanner = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = cardBg("#F50A5A46", "#446EE7B7", dp(18).toFloat(), dp(1))
+            background = gradCardBg("#F50A6850", "#F7064436", "#556EE7B7", dp(18).toFloat(), dp(1))
             setPadding(dp(12), dp(10), dp(12), dp(10))
-            elevation = dp(8).toFloat()
+            elevation = dp(10).toFloat()
         }
         turnIcon = ImageView(this).apply {
             layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply { rightMargin = dp(10) }
@@ -451,7 +454,7 @@ class RideActivity : AppCompatActivity() {
         }
         val menuBtn = railFab("SET", "#F00A101C", "#E2E8F0") {
             refreshSettingsVisuals?.invoke()
-            menuScrim.visibility = View.VISIBLE
+            openMenuDrawer()
         }
         val zoomPill = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -512,8 +515,8 @@ class RideActivity : AppCompatActivity() {
 
         val deckCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = cardBg("#F5090F1B", "#3094A3B8", dp(20).toFloat(), dp(1))
-            elevation = dp(10).toFloat()
+            background = gradCardBg("#F50E1524", "#FA070B14", "#3394A3B8", dp(20).toFloat(), dp(1))
+            elevation = dp(12).toFloat()
         }
 
         // Thin emerald route progress bar across top of bottom deck
@@ -665,9 +668,10 @@ class RideActivity : AppCompatActivity() {
                 typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
                 setTextColor(Color.WHITE)
             }
-            val okBtn = compactBtn("I'M OK — CANCEL ALERT", "#FFFFFF", Color.parseColor("#7F1D1D")).apply {
+            val okBtn = compactBtn("I'M OK — CANCEL ALERT", "#FFFFFF", Color.parseColor("#7F1D1D")) {
+                startRideService("CANCEL_CRASH")
+            }.apply {
                 textSize = 15f
-                setOnClickListener { startRideService("CANCEL_CRASH") }
             }
             box.addView(crashTextView)
             box.addView(okBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(58)).apply { topMargin = dp(28) })
@@ -843,13 +847,35 @@ class RideActivity : AppCompatActivity() {
                     startRideService("ROUTE_HOME")
                 }
             )
+            val savedPlaces = SavedPlacesStore.loadPlaces(this)
+            for (sp in savedPlaces.take(6)) {
+                val km = GeoMath.distanceMeters(RideService.currentLat, RideService.currentLon, sp.lat, sp.lon) / 1000.0
+                searchDropdown.addView(
+                    buildSuggestionRow(
+                        sp.label,
+                        "${sp.tag} · Saved place",
+                        String.format(Locale.US, "%.1f km", km)
+                    ) {
+                        routeToCoords(sp.label, sp.lat, sp.lon)
+                    }
+                )
+            }
             searchDropdown.visibility = View.VISIBLE
             return
         }
 
+        val qLower = q.lowercase(Locale.US)
+        val savedMatches = if (PuneOfflineAtlas.extractFirstHttpsUrl(q) == null) {
+            SavedPlacesStore.loadPlaces(this)
+                .filter { it.label.lowercase(Locale.US).contains(qLower) || it.tag.lowercase(Locale.US).contains(qLower) }
+                .map { PlaceResult(it.label, "${it.tag} · Saved", it.lat, it.lon, "Saved") }
+        } else {
+            emptyList()
+        }
         val offline = PuneOfflineAtlas.searchOffline(q, RideService.currentLat, RideService.currentLon)
-        if (offline.isNotEmpty() && PuneOfflineAtlas.extractFirstHttpsUrl(q) == null) {
-            showSuggestionsList(offline)
+        val instant = (savedMatches + offline).take(6)
+        if (instant.isNotEmpty() && PuneOfflineAtlas.extractFirstHttpsUrl(q) == null) {
+            showSuggestionsList(instant)
         } else {
             searchDropdown.addView(TextView(this).apply {
                 text = if (PuneOfflineAtlas.extractFirstHttpsUrl(q) != null) "Resolving Google Maps link..." else "Searching..."
@@ -861,7 +887,17 @@ class RideActivity : AppCompatActivity() {
         }
 
         thread {
-            val matches = OsrmRouter.searchPlaces(q, RideService.currentLat, RideService.currentLon)
+            val remote = OsrmRouter.searchPlaces(q, RideService.currentLat, RideService.currentLon)
+            val matches = if (savedMatches.isNotEmpty()) {
+                val merged = ArrayList<PlaceResult>(savedMatches)
+                for (r in remote) {
+                    val dup = merged.any { GeoMath.distanceMeters(it.lat, it.lon, r.lat, r.lon) < 100.0 }
+                    if (!dup) merged.add(r)
+                }
+                merged.take(6)
+            } else {
+                remote
+            }
             runOnUiThread {
                 if (seq != searchSeq.get()) return@runOnUiThread
                 if (matches.isEmpty()) {
@@ -884,38 +920,73 @@ class RideActivity : AppCompatActivity() {
         }
     }
 
+    private fun routeToCoords(name: String, lat: Double, lon: Double) {
+        searchInput.setText(name)
+        searchInput.clearFocus()
+        searchDropdown.visibility = View.GONE
+        searchExpandedWhileNav = false
+        val intent = Intent(this@RideActivity, RideService::class.java).apply {
+            action = "ROUTE_COORDS"
+            putExtra("name", name)
+            putExtra("lat", lat)
+            putExtra("lon", lon)
+        }
+        startFg(intent)
+    }
+
     private fun showSuggestionsList(matches: List<PlaceResult>) {
         searchDropdown.removeAllViews()
+        val existing = SavedPlacesStore.loadPlaces(this)
         for (place in matches.take(6)) {
             val km = GeoMath.distanceMeters(RideService.currentLat, RideService.currentLon, place.lat, place.lon) / 1000.0
+            val alreadySaved = existing.any { GeoMath.distanceMeters(it.lat, it.lon, place.lat, place.lon) < 50.0 }
+            val saveAction: (() -> Unit)? = if (alreadySaved) null else {
+                {
+                    val lower = place.name.lowercase(Locale.US)
+                    val guessedTag = when {
+                        lower.contains("office") || lower.contains("tech") || lower.contains("infotech") -> "Office"
+                        lower.contains("gym") || lower.contains("fitness") -> "Gym"
+                        lower.contains("home") || lower.contains("villa") || lower.contains("house") -> "Friend"
+                        else -> "Other"
+                    }
+                    SavedPlacesStore.addPlace(
+                        this@RideActivity,
+                        SavedPlace(
+                            id = System.currentTimeMillis(),
+                            label = place.name,
+                            tag = guessedTag,
+                            lat = place.lat,
+                            lon = place.lon
+                        )
+                    )
+                    refreshSettingsVisuals?.invoke()
+                }
+            }
             searchDropdown.addView(
                 buildSuggestionRow(
                     place.name,
                     place.subtitle,
-                    "${String.format(Locale.US, "%.1f km", km)} · ${place.source}"
+                    "${String.format(Locale.US, "%.1f km", km)} · ${place.source}",
+                    onSave = saveAction
                 ) {
-                    searchInput.setText(place.name)
-                    searchInput.clearFocus()
-                    searchDropdown.visibility = View.GONE
-                    searchExpandedWhileNav = false
-                    val intent = Intent(this@RideActivity, RideService::class.java).apply {
-                        action = "ROUTE_COORDS"
-                        putExtra("name", place.name)
-                        putExtra("lat", place.lat)
-                        putExtra("lon", place.lon)
-                    }
-                    startFg(intent)
+                    routeToCoords(place.name, place.lat, place.lon)
                 }
             )
         }
         searchDropdown.visibility = View.VISIBLE
     }
 
-    private fun buildSuggestionRow(title: String, subtitle: String, meta: String, onClick: () -> Unit): LinearLayout {
+    private fun buildSuggestionRow(
+        title: String,
+        subtitle: String,
+        meta: String,
+        onSave: (() -> Unit)? = null,
+        onClick: () -> Unit
+    ): LinearLayout {
         return LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), dp(10), dp(14), dp(10))
+            setPadding(dp(14), dp(10), dp(10), dp(10))
             setOnClickListener { onClick() }
             val textCol = LinearLayout(this@RideActivity).apply {
                 orientation = LinearLayout.VERTICAL
@@ -945,6 +1016,25 @@ class RideActivity : AppCompatActivity() {
                 typeface = Typeface.create(Typeface.MONOSPACE, Typeface.NORMAL)
                 setTextColor(Color.parseColor("#38BDF8"))
             })
+            if (onSave != null) {
+                val saveBtn = TextView(this@RideActivity).apply {
+                    text = "+"
+                    textSize = 14f
+                    gravity = Gravity.CENTER
+                    typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                    setTextColor(Color.parseColor("#34D399"))
+                    background = cardBg("#1A10B981", "#4410B981", dp(8).toFloat(), dp(1))
+                    layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply { leftMargin = dp(8) }
+                    setOnClickListener {
+                        onSave()
+                        text = "✓"
+                        setTextColor(Color.WHITE)
+                        background = cardBg("#059669", "#446EE7B7", dp(8).toFloat(), dp(1))
+                        isEnabled = false
+                    }
+                }
+                addView(saveBtn)
+            }
         }
     }
 
@@ -957,11 +1047,34 @@ class RideActivity : AppCompatActivity() {
         }
     }
 
+    private fun openMenuDrawer() {
+        if (!::menuScrim.isInitialized) return
+        menuScrim.animate().cancel()
+        menuScrim.alpha = 0f
+        menuScrim.visibility = View.VISIBLE
+        menuScrim.animate().alpha(1f).setDuration(190L).start()
+        val drawer = menuScrim.getChildAt(0)
+        if (drawer != null) {
+            drawer.animate().cancel()
+            drawer.translationX = dp(36).toFloat()
+            drawer.animate().translationX(0f).setDuration(230L).start()
+        }
+    }
+
+    private fun closeMenuDrawer() {
+        if (!::menuScrim.isInitialized) return
+        menuScrim.animate().cancel()
+        menuScrim.animate().alpha(0f).setDuration(150L).withEndAction {
+            menuScrim.visibility = View.GONE
+            menuScrim.alpha = 1f
+        }.start()
+    }
+
     private fun buildMenuDrawer(): FrameLayout {
         val scrim = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#B0020617"))
             visibility = View.GONE
-            setOnClickListener { visibility = View.GONE }
+            setOnClickListener { closeMenuDrawer() }
         }
 
         val panel = LinearLayout(this).apply {
@@ -1002,6 +1115,174 @@ class RideActivity : AppCompatActivity() {
         panel.addView(routeHomeBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)))
         panel.addView(pinBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(38)).apply { topMargin = dp(6) })
 
+        // Saved Places (Office, Friend's Home, Gym, etc. — zero clutter on main screen)
+        val savedPlacesHeaderBtn = compactBtn("Saved Places", "#1E293B", Color.WHITE) {}
+        val savedPlacesBody = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (savedPlacesExpanded) View.VISIBLE else View.GONE
+            setPadding(0, dp(8), 0, 0)
+        }
+        val placeLabelInput = fuelInput("Name (e.g. Office, Rahul's Home)", InputType.TYPE_CLASS_TEXT)
+        val placeLinkInput = fuelInput("Paste Google Maps link or lat, lon", InputType.TYPE_CLASS_TEXT)
+        val placeTags = listOf("Office", "Friend", "Gym", "Other")
+        var selectedPlaceTag = "Friend"
+        val placeTagSeg = segmentedRow(placeTags, 1, "#0284C7") { idx ->
+            selectedPlaceTag = placeTags[idx]
+        }
+        val placeStatusView = TextView(this).apply {
+            textSize = 10.5f
+            setTextColor(Color.parseColor("#94A3B8"))
+            visibility = View.GONE
+            setPadding(0, dp(4), 0, 0)
+        }
+        val placeBtnsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(6)
+            }
+        }
+        val addLinkBtn = compactBtn("Save from Link", "#0284C7", Color.WHITE) {}
+        val addGpsBtn = compactBtn("Save Current GPS", "#059669", Color.WHITE) {}
+        placeBtnsRow.addView(addLinkBtn, LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(4) })
+        placeBtnsRow.addView(addGpsBtn, LinearLayout.LayoutParams(0, dp(38), 1f))
+
+        savedPlacesBody.addView(placeLabelInput, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(38)))
+        savedPlacesBody.addView(placeLinkInput, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(38)).apply { topMargin = dp(6) })
+        savedPlacesBody.addView(placeTagSeg.first, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(6) })
+        savedPlacesBody.addView(placeBtnsRow)
+        savedPlacesBody.addView(placeStatusView)
+
+        val savedPlacesListWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        savedPlacesBody.addView(savedPlacesListWrap)
+
+        var renderSavedPlaces: () -> Unit = {}
+        renderSavedPlaces = {
+            val places = SavedPlacesStore.loadPlaces(this)
+            val tail = if (savedPlacesExpanded) "Hide" else if (places.isNotEmpty()) "${places.size} saved" else "Add"
+            savedPlacesHeaderBtn.text = "Saved Places  ($tail)"
+            savedPlacesListWrap.removeAllViews()
+            if (places.isEmpty()) {
+                savedPlacesListWrap.addView(TextView(this).apply {
+                    text = "Add your office, friend's home, or regular spots here for one-tap routing."
+                    textSize = 10.5f
+                    setTextColor(Color.parseColor("#94A3B8"))
+                    background = cardBg("#0AFFFFFF", "#1FFFFFFF", dp(10).toFloat(), dp(1))
+                    setPadding(dp(10), dp(8), dp(10), dp(8))
+                })
+            } else {
+                for (p in places) {
+                    val km = GeoMath.distanceMeters(RideService.currentLat, RideService.currentLon, p.lat, p.lon) / 1000.0
+                    val row = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        background = cardBg("#0DFFFFFF", "#1FFFFFFF", dp(10).toFloat(), dp(1))
+                        setPadding(dp(10), dp(8), dp(6), dp(8))
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { bottomMargin = dp(5) }
+                    }
+                    val col = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    col.addView(TextView(this).apply {
+                        text = p.label
+                        textSize = 12f
+                        maxLines = 1
+                        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                        setTextColor(Color.WHITE)
+                    })
+                    col.addView(TextView(this).apply {
+                        text = String.format(Locale.US, "%s · %.1f km", p.tag, km)
+                        textSize = 10f
+                        setTextColor(Color.parseColor("#94A3B8"))
+                    })
+                    val goBtn = compactBtn("Go", "#059669", Color.WHITE) {
+                        scrim.visibility = View.GONE
+                        routeToCoords(p.label, p.lat, p.lon)
+                    }
+                    val delBtn = TextView(this).apply {
+                        text = "X"
+                        textSize = 11f
+                        gravity = Gravity.CENTER
+                        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                        setTextColor(Color.parseColor("#FCA5A5"))
+                        setPadding(dp(10), dp(6), dp(8), dp(6))
+                        setOnClickListener {
+                            SavedPlacesStore.deletePlace(this@RideActivity, p.id)
+                            renderSavedPlaces()
+                        }
+                    }
+                    row.addView(col)
+                    row.addView(goBtn, LinearLayout.LayoutParams(dp(44), dp(32)).apply { leftMargin = dp(6) })
+                    row.addView(delBtn)
+                    savedPlacesListWrap.addView(row)
+                }
+            }
+        }
+
+        addGpsBtn.setOnClickListener {
+            val label = placeLabelInput.text.toString().trim().ifEmpty { selectedPlaceTag }
+            SavedPlacesStore.addPlace(
+                this,
+                SavedPlace(System.currentTimeMillis(), label, selectedPlaceTag, RideService.currentLat, RideService.currentLon)
+            )
+            placeLabelInput.setText("")
+            placeLinkInput.setText("")
+            placeStatusView.text = "Saved \"$label\" at current GPS."
+            placeStatusView.setTextColor(Color.parseColor("#34D399"))
+            placeStatusView.visibility = View.VISIBLE
+            renderSavedPlaces()
+        }
+
+        addLinkBtn.setOnClickListener {
+            val rawLink = placeLinkInput.text.toString().trim()
+            if (rawLink.isEmpty()) {
+                placeStatusView.text = "Paste a Google Maps link or coordinates, or tap Save Current GPS."
+                placeStatusView.setTextColor(Color.parseColor("#FCA5A5"))
+                placeStatusView.visibility = View.VISIBLE
+                return@setOnClickListener
+            }
+            val customLabel = placeLabelInput.text.toString().trim()
+            placeStatusView.text = "Finding location..."
+            placeStatusView.setTextColor(Color.parseColor("#94A3B8"))
+            placeStatusView.visibility = View.VISIBLE
+            thread {
+                val found = OsrmRouter.searchPlaces(rawLink, RideService.currentLat, RideService.currentLon).firstOrNull()
+                runOnUiThread {
+                    if (found == null) {
+                        placeStatusView.text = "Could not resolve that link. Check internet and try again."
+                        placeStatusView.setTextColor(Color.parseColor("#FCA5A5"))
+                        return@runOnUiThread
+                    }
+                    val finalLabel = if (customLabel.isNotEmpty()) customLabel else found.name
+                    SavedPlacesStore.addPlace(
+                        this@RideActivity,
+                        SavedPlace(System.currentTimeMillis(), finalLabel, selectedPlaceTag, found.lat, found.lon)
+                    )
+                    placeLabelInput.setText("")
+                    placeLinkInput.setText("")
+                    placeStatusView.text = "Saved \"$finalLabel\"."
+                    placeStatusView.setTextColor(Color.parseColor("#34D399"))
+                    renderSavedPlaces()
+                }
+            }
+        }
+
+        savedPlacesHeaderBtn.setOnClickListener {
+            savedPlacesExpanded = !savedPlacesExpanded
+            savedPlacesBody.visibility = if (savedPlacesExpanded) View.VISIBLE else View.GONE
+            placeStatusView.visibility = View.GONE
+            renderSavedPlaces()
+        }
+
+        panel.addView(savedPlacesHeaderBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(40)).apply { topMargin = dp(8) })
+        panel.addView(savedPlacesBody)
+
         // Map & Display — instant one-tap segmented controls (all choices visible at once)
         panel.addView(sectionLabel("Map & display"))
         panel.addView(subLabel("Theme"))
@@ -1037,9 +1318,16 @@ class RideActivity : AppCompatActivity() {
                 updateFollowVisuals(true)
                 mapView.controller.setZoom(17.2)
                 mapView.mapOrientation = -hdg
-                mapView.controller.animateTo(offsetForwardPoint(riderPt, hdg, 130.0))
+                lastMapOrientationDeg = -hdg
+                val target = offsetForwardPoint(riderPt, hdg, 130.0)
+                lastFollowLat = target.latitude
+                lastFollowLon = target.longitude
+                mapView.controller.animateTo(target)
             } else {
                 mapView.mapOrientation = 0f
+                lastMapOrientationDeg = 0f
+                lastFollowLat = riderPt.latitude
+                lastFollowLon = riderPt.longitude
                 mapView.controller.animateTo(riderPt)
             }
             mapView.invalidate()
@@ -1369,6 +1657,231 @@ class RideActivity : AppCompatActivity() {
         panel.addView(fuelHeaderBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)))
         panel.addView(fuelBody)
 
+        // Collapsible Trip Insights & History (deep inside Settings — zero main-screen clutter)
+        val insightsHeaderBtn = compactBtn("Trip Insights & History", "#1E293B", Color.WHITE) {}
+        val insightsBody = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (insightsSectionExpanded) View.VISIBLE else View.GONE
+            setPadding(0, dp(8), 0, 0)
+        }
+        val currentTripCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardBg("#0DFFFFFF", "#2610B981", dp(12).toFloat(), dp(1))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        val currentTripHeader = TextView(this).apply {
+            text = "CURRENT TRIP"
+            textSize = 10f
+            letterSpacing = 0.08f
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(Color.parseColor("#34D399"))
+        }
+        val currentTripWindow = TextView(this).apply {
+            textSize = 11.5f
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            setPadding(0, dp(4), 0, dp(2))
+        }
+        val currentTripMetrics = TextView(this).apply {
+            textSize = 11f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.NORMAL)
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setPadding(0, dp(2), 0, dp(8))
+        }
+        val saveTripBtn = compactBtn("Save & Start New Trip", "#059669", Color.WHITE) {}
+        currentTripCard.addView(currentTripHeader)
+        currentTripCard.addView(currentTripWindow)
+        currentTripCard.addView(currentTripMetrics)
+        currentTripCard.addView(saveTripBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(36)))
+        insightsBody.addView(currentTripCard)
+
+        val tripHistoryListWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        insightsBody.addView(tripHistoryListWrap)
+
+        var confirmClearTrips = false
+        val clearTripsBtn = compactBtn("Clear Trip History", "#334155", Color.parseColor("#FCA5A5")) {}
+        clearTripsBtn.visibility = View.GONE
+        insightsBody.addView(
+            clearTripsBtn,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(36)).apply { topMargin = dp(6) }
+        )
+
+        val tripDayFmt = SimpleDateFormat("d MMM", Locale.US)
+        val tripTimeFmt = SimpleDateFormat("h:mm a", Locale.US)
+
+        var renderInsightsPanel: () -> Unit = {}
+        renderInsightsPanel = {
+            val savedTrips = TripLogStore.loadTrips(this)
+            val arrowText = if (insightsSectionExpanded) "Hide" else if (savedTrips.isNotEmpty()) "${savedTrips.size} trips" else "Open"
+            insightsHeaderBtn.text = "Trip Insights & History  ($arrowText)"
+
+            val nowMs = System.currentTimeMillis()
+            val startMs = RideService.rideStartMs
+            val liveDistKm = RideService.tripDistanceMeters / 1000.0
+            if (startMs > 0L) {
+                val totalSec = ((nowMs - startMs) / 1000L).coerceAtLeast(0L)
+                val originTag = if (RideService.tripLeftFromHome) "Left Home" else "Started"
+                val destPart = if (RideService.tripDestLabel.isNotBlank()) " · to ${RideService.tripDestLabel}" else ""
+                currentTripWindow.text = "$originTag · ${tripTimeFmt.format(Date(startMs))}$destPart"
+                val avgSpd = if (RideService.tripMovingSec > 5L) {
+                    Math.round(liveDistKm / (RideService.tripMovingSec / 3600.0)).toInt().coerceIn(0, 220)
+                } else {
+                    0
+                }
+                val fuelDuringTrip = FuelLogStore.loadStops(this).count { it.timestampMs in startMs..nowMs }
+                val estSuffix = if (RideService.tripEstimatedSec > 0L) {
+                    " (est ${formatDurationCompact(RideService.tripEstimatedSec)})"
+                } else {
+                    ""
+                }
+                currentTripMetrics.text = String.format(
+                    Locale.US,
+                    "Total: %s%s\nMoving: %s  ·  Stopped: %s\nStops: %d  ·  Longest: %s\nDistance: %.2f km  ·  Avg %d / Max %d km/h\nPotholes: %d  ·  Hard brakes: %d\nMax lean: %.0f°  ·  Fuel stops: %d",
+                    formatDurationCompact(totalSec),
+                    estSuffix,
+                    formatDurationCompact(RideService.tripMovingSec),
+                    formatDurationCompact(RideService.tripStoppedSec),
+                    RideService.tripStopCount,
+                    formatDurationCompact(RideService.tripLongestStopSec),
+                    liveDistKm,
+                    avgSpd,
+                    RideService.maxSpeedKmh,
+                    RideService.tripPotholeCount,
+                    RideService.tripHardBrakeCount,
+                    RideService.maxLeanAngleDeg,
+                    fuelDuringTrip
+                )
+            } else {
+                currentTripWindow.text = "Waiting to ride"
+                currentTripMetrics.text = "Leave Home or start a route to track actual time, stops, potholes, hard brakes, and lean automatically."
+            }
+
+            tripHistoryListWrap.removeAllViews()
+            tripHistoryListWrap.addView(subLabel("Previous trips"))
+            if (savedTrips.isEmpty()) {
+                tripHistoryListWrap.addView(TextView(this).apply {
+                    text = "No saved trips yet. Completed rides appear here automatically."
+                    textSize = 11f
+                    setTextColor(Color.parseColor("#94A3B8"))
+                    background = cardBg("#0AFFFFFF", "#1FFFFFFF", dp(10).toFloat(), dp(1))
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                })
+                clearTripsBtn.visibility = View.GONE
+                confirmClearTrips = false
+            } else {
+                for (trip in savedTrips.take(20)) {
+                    val card = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        background = cardBg("#0DFFFFFF", "#1FFFFFFF", dp(12).toFloat(), dp(1))
+                        setPadding(dp(11), dp(9), dp(9), dp(9))
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { bottomMargin = dp(6) }
+                    }
+                    val topRow = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                    val titleCol = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    val badgeParts = mutableListOf<String>()
+                    if (trip.leftFromHome) badgeParts.add("Left Home")
+                    if (trip.arrivedHome) badgeParts.add("Arrived Home")
+                    val badgeLine = if (badgeParts.isNotEmpty()) "  ·  ${badgeParts.joinToString(" · ")}" else ""
+                    titleCol.addView(TextView(this).apply {
+                        text = trip.title
+                        textSize = 12f
+                        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                        setTextColor(Color.WHITE)
+                        maxLines = 1
+                    })
+                    titleCol.addView(TextView(this).apply {
+                        text = "${tripDayFmt.format(Date(trip.startMs))} · ${tripTimeFmt.format(Date(trip.startMs))} → ${tripTimeFmt.format(Date(trip.endMs))}$badgeLine"
+                        textSize = 10f
+                        setTextColor(Color.parseColor("#94A3B8"))
+                        maxLines = 1
+                    })
+                    val delTripBtn = TextView(this).apply {
+                        text = "X"
+                        textSize = 11f
+                        gravity = Gravity.CENTER
+                        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                        setTextColor(Color.parseColor("#FCA5A5"))
+                        setPadding(dp(10), dp(4), dp(8), dp(4))
+                        setOnClickListener {
+                            TripLogStore.deleteTrip(this@RideActivity, trip.id)
+                            confirmClearTrips = false
+                            renderInsightsPanel()
+                        }
+                    }
+                    topRow.addView(titleCol)
+                    topRow.addView(delTripBtn)
+                    card.addView(topRow)
+
+                    val actualSec = ((trip.endMs - trip.startMs) / 1000L).coerceAtLeast(0L)
+                    val estPart = if (trip.estimatedSec > 0L) " (est ${formatDurationCompact(trip.estimatedSec)})" else ""
+                    card.addView(TextView(this).apply {
+                        text = String.format(
+                            Locale.US,
+                            "Actual: %s%s\nMove %s · Stop %s · %d stops (max %s)\n%.2f km · Avg %d / Max %d km/h\nPotholes %d · Brakes %d · Lean %d° · Fuel %d",
+                            formatDurationCompact(actualSec),
+                            estPart,
+                            formatDurationCompact(trip.movingSec),
+                            formatDurationCompact(trip.stoppedSec),
+                            trip.stopCount,
+                            formatDurationCompact(trip.longestStopSec),
+                            trip.distanceKm,
+                            trip.avgSpeedKmh,
+                            trip.maxSpeedKmh,
+                            trip.potholeCount,
+                            trip.hardBrakeCount,
+                            trip.maxLeanDeg,
+                            trip.fuelStopCount
+                        )
+                        textSize = 10.5f
+                        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.NORMAL)
+                        setTextColor(Color.parseColor("#CBD5E1"))
+                        setPadding(0, dp(5), 0, 0)
+                    })
+                    tripHistoryListWrap.addView(card)
+                }
+                clearTripsBtn.visibility = View.VISIBLE
+                clearTripsBtn.text = if (confirmClearTrips) "Tap again to clear all trips" else "Clear Trip History"
+            }
+        }
+        renderInsightsLive = renderInsightsPanel
+
+        saveTripBtn.setOnClickListener {
+            startRideService("RESET_TRIP")
+            searchHandler.postDelayed({ renderInsightsPanel() }, 250L)
+        }
+        clearTripsBtn.setOnClickListener {
+            if (!confirmClearTrips) {
+                confirmClearTrips = true
+                clearTripsBtn.text = "Tap again to clear all trips"
+            } else {
+                TripLogStore.clearAll(this)
+                confirmClearTrips = false
+                renderInsightsPanel()
+            }
+        }
+        insightsHeaderBtn.setOnClickListener {
+            insightsSectionExpanded = !insightsSectionExpanded
+            insightsBody.visibility = if (insightsSectionExpanded) View.VISIBLE else View.GONE
+            confirmClearTrips = false
+            renderInsightsPanel()
+        }
+
+        panel.addView(sectionLabel("Trip insights"))
+        panel.addView(insightsHeaderBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)))
+        panel.addView(insightsBody)
+
         refreshSettingsVisuals = {
             themeSeg.second(
                 when {
@@ -1383,6 +1896,8 @@ class RideActivity : AppCompatActivity() {
             limSeg.second(limits.indexOf(RideService.prefs.speedAlertKmh).coerceAtLeast(2))
             if (::sensorInfoView.isInitialized) sensorInfoView.text = formatSensorReadout()
             renderFuelPanel()
+            renderInsightsPanel()
+            renderSavedPlaces()
         }
 
         val scroll = ScrollView(this).apply { addView(panel) }
@@ -1531,8 +2046,9 @@ class RideActivity : AppCompatActivity() {
         if (lastAppliedDarkMap != RideService.prefs.darkMap) {
             applyMapTheme()
         }
-        if (::menuScrim.isInitialized && menuScrim.visibility == View.VISIBLE && ::sensorInfoView.isInitialized) {
-            sensorInfoView.text = formatSensorReadout()
+        if (::menuScrim.isInitialized && menuScrim.visibility == View.VISIBLE) {
+            if (::sensorInfoView.isInitialized) sensorInfoView.text = formatSensorReadout()
+            if (insightsSectionExpanded) renderInsightsLive?.invoke()
         }
 
         // When a new route starts, snap immediately behind the arrow facing down the road
@@ -1585,7 +2101,11 @@ class RideActivity : AppCompatActivity() {
                     RideService.bearingDeg = initBearing
                     mapView.controller.setZoom(17.2)
                     mapView.mapOrientation = -initBearing
-                    mapView.controller.animateTo(offsetForwardPoint(riderPt, initBearing, 130.0))
+                    lastMapOrientationDeg = -initBearing
+                    val target = offsetForwardPoint(riderPt, initBearing, 130.0)
+                    lastFollowLat = target.latitude
+                    lastFollowLon = target.longitude
+                    mapView.controller.animateTo(target)
                 }
             }
         }
@@ -1710,6 +2230,18 @@ class RideActivity : AppCompatActivity() {
         val acc = if (RideService.gpsAccuracyM > 0) "±${RideService.gpsAccuracyM} m" else "waiting"
         val lux = if (RideService.ambientLux >= 0f) "${RideService.ambientLux.toInt()} lx" else "n/a"
         return "Heading: $hdg°  ·  Light: $lux\nLean: $lean\nAltitude: $alt  ·  GPS: $acc"
+    }
+
+    private fun formatDurationCompact(sec: Long): String {
+        val s = sec.coerceAtLeast(0L)
+        val h = s / 3600L
+        val m = (s % 3600L) / 60L
+        val remS = s % 60L
+        return when {
+            h > 0L -> String.format(Locale.US, "%dh %02dm", h, m)
+            m > 0L -> "${m}m"
+            else -> "${remS}s"
+        }
     }
 
     private fun hideSystemBars() {
@@ -1846,6 +2378,7 @@ class RideActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#E2E8F0"))
             background = cardBg("#18FFFFFF", "#1FFFFFFF", dp(9).toFloat(), dp(1))
             layoutParams = LinearLayout.LayoutParams(dp(36), dp(30))
+            attachPressFeedback(this)
             setOnClickListener { onClick() }
         }
     }
@@ -1860,6 +2393,7 @@ class RideActivity : AppCompatActivity() {
             setTextColor(Color.parseColor(fgHex))
             background = cardBg(bgHex, "#3394A3B8", dp(12).toFloat(), dp(1))
             elevation = dp(6).toFloat()
+            attachPressFeedback(this)
             setOnClickListener { onClick() }
         }
     }
@@ -1873,7 +2407,18 @@ class RideActivity : AppCompatActivity() {
             setTextColor(fgColor)
             background = cardBg(bgHex, "#3394A3B8", dp(12).toFloat(), dp(1))
             setPadding(dp(8), 0, dp(8), 0)
+            attachPressFeedback(this)
             setOnClickListener { onClick() }
+        }
+    }
+
+    private fun attachPressFeedback(view: View) {
+        view.setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> v.animate().scaleX(0.94f).scaleY(0.94f).setDuration(80L).start()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> v.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
+            }
+            false
         }
     }
 
@@ -1944,6 +2489,14 @@ class RideActivity : AppCompatActivity() {
 
     private fun cardBg(fillHex: String, strokeHex: String, radiusPx: Float, strokePx: Int = 2) = GradientDrawable().apply {
         setColor(Color.parseColor(fillHex))
+        setStroke(strokePx, Color.parseColor(strokeHex))
+        cornerRadius = radiusPx
+    }
+
+    private fun gradCardBg(topHex: String, bottomHex: String, strokeHex: String, radiusPx: Float, strokePx: Int = 1) = GradientDrawable(
+        GradientDrawable.Orientation.TOP_BOTTOM,
+        intArrayOf(Color.parseColor(topHex), Color.parseColor(bottomHex))
+    ).apply {
         setStroke(strokePx, Color.parseColor(strokeHex))
         cornerRadius = radiusPx
     }

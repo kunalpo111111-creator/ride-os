@@ -59,6 +59,143 @@ input[type="range"].precision-slider::-moz-range-thumb {
   cursor: pointer;
 }
 
+/* RideOS Automotive Cockpit Motion & Glass Polish (compositor-only) */
+@keyframes rideos-backdrop-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes rideos-drawer-in {
+  from {
+    opacity: 0;
+    transform: translateX(28px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes rideos-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes rideos-deck-up {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes rideos-beacon-ring {
+  0% {
+    opacity: 0.72;
+    transform: scale(0.65);
+  }
+  75% {
+    opacity: 0;
+    transform: scale(1.65);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.65);
+  }
+}
+
+@keyframes rideos-headlight-breathe {
+  0%, 100% { opacity: 0.85; }
+  50% { opacity: 1; }
+}
+
+@keyframes rideos-progress-shimmer {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(220%); }
+}
+
+@keyframes rideos-overspeed-glow {
+  0%, 100% {
+    box-shadow: 0 18px 46px rgba(0, 0, 0, 0.78), 0 0 0 1px rgba(244, 63, 94, 0.55), 0 0 22px rgba(244, 63, 94, 0.22);
+  }
+  50% {
+    box-shadow: 0 18px 46px rgba(0, 0, 0, 0.78), 0 0 0 1px rgba(244, 63, 94, 0.9), 0 0 34px rgba(244, 63, 94, 0.42);
+  }
+}
+
+.rideos-backdrop-in {
+  animation: rideos-backdrop-in 190ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.rideos-drawer-in {
+  animation: rideos-drawer-in 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.rideos-pop-in {
+  animation: rideos-pop-in 190ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.rideos-deck-up {
+  animation: rideos-deck-up 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.rideos-beacon-ring {
+  animation: rideos-beacon-ring 2.6s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.rideos-headlight {
+  animation: rideos-headlight-breathe 3.6s ease-in-out infinite;
+}
+
+.rideos-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.48) 50%, transparent 100%);
+  animation: rideos-progress-shimmer 2.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.rideos-overspeed {
+  animation: rideos-overspeed-glow 1.4s ease-in-out infinite;
+}
+
+.rideos-glass {
+  background: linear-gradient(180deg, rgba(14, 21, 36, 0.92) 0%, rgba(7, 11, 20, 0.96) 100%);
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+.rideos-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.28) transparent;
+}
+
+.rideos-scroll::-webkit-scrollbar {
+  width: 5px;
+}
+
+.rideos-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.rideos-scroll::-webkit-scrollbar-thumb {
+  background-color: rgba(148, 163, 184, 0.28);
+  border-radius: 9999px;
+}
+
+.rideos-scroll::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(148, 163, 184, 0.45);
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
@@ -71,3 +208,4 @@ input[type="range"].precision-slider::-moz-range-thumb {
     transition-duration: 0.01ms !important;
   }
 }
+
