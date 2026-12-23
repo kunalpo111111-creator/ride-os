@@ -1,4 +1,4 @@
-export type AppTab = 'hud' | 'ble' | 'bridge' | 'dossier' | 'roadmap';
+export type AppTab = 'rideos' | 'hud' | 'ble' | 'bridge' | 'dossier' | 'roadmap';
 
 export type ManeuverType =
   | 'straight'

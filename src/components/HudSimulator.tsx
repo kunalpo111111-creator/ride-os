@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react';
 import { Copy, Check, Download, Pause, Play, RotateCcw, Upload, X, Zap } from 'lucide-react';
 import { DEMO_ROUTE_STEPS, DEVICE_SPEC, MANEUVER_META } from '../data/verifiedData';
-import type { HudUploadState } from '../App';
 import { HudState, ManeuverType } from '../types';
+
 import {
   formatCompactNotification,
   formatRemaining,
@@ -10,6 +10,15 @@ import {
 } from '../utils/formatters';
 import { exportHudToPng } from '../utils/exportHudPng';
 import { ManeuverArrow } from './ManeuverArrow';
+
+export interface HudUploadState {
+  active: boolean;
+  status: string;
+  currentBlock: number;
+  totalBlocks: number;
+  done: boolean;
+  error: string | null;
+}
 
 interface HudSimulatorProps {
   hud: HudState;
